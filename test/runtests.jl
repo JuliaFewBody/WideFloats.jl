@@ -75,6 +75,19 @@ end
         a = sample(rng, T)
         Float64(a) === Float64(exact(a))
     end
+    # to and from BigFloat of any precision, compared with whole numbers
+    D = digits_of(T)
+    @test setprecision(BigFloat, 4000) do
+        all(1:3000) do _
+            a = sample(rng, T)
+            n = sum(big(a.c.d[k]) << (52 * (k - 1)) for k in 1:D) * (signbit(a) ? -1 : 1)
+            p = rand(rng, (2, 53, 64, 52D, rand(rng, 1:1300)))
+            m = rand(rng, (RoundNearest, RoundUp, RoundDown, RoundToZero))
+            x = BigFloat(a, m; precision=p)
+            exact(a) == ldexp(BigFloat(n; precision=52D), 52 * (a.c.e - D)) && x == BigFloat(exact(a), m; precision=p) && precision(x) == p &&
+                abs(exact(T(x)) - x) <= abs(x) * big(2.0)^-(52D - 51) && (p > 52 * (D - 1) || exact(T(x)) == x)
+        end
+    end
     @test T("0.1") == T(big"1" / 10) || abs(T("0.1") - T(1) / 10) <= eps(T)
     @test Int(T(-12)) == -12 && round(Int, T(2.6)) == 3 && floor(T(-2.5)) == -3 && trunc(Int, T(2.6)) == 2
     @test T(1 // 3) * 3 ≈ 1 && T(π) ≈ BigFloat(π)
@@ -165,6 +178,84 @@ end
     @test isnan((WideVec(-x)^0.5)[1]) && (WideVec(-x)^3.0)[1] == -8
 end
 
+@testset "inverse, hyperbolic and other functions: $T" for T in TYPES
+    rng = MersenneTwister(7)
+    D = digits_of(T)
+    setprecision(BigFloat, 3 * 52D + 400) do
+        r() = rand(rng, BigFloat) - 0.5
+        tiny(n) = big(2.0)^-rand(rng, 0:n)
+        many(f, n=60) = T.(vcat([f() for _ in 1:n]...))
+        any_size = many(() -> [2r(), 60r(), r() * tiny(60D), r() * big(2.0)^-rand(rng, 28:36), big(rand(rng, -9:9))])
+        positive = abs.(many(() -> [20r(), 1 + r() * tiny(50D), r() * big(2.0)^rand(rng, -3000:3000)]))
+        inside = many(() -> [2r(), r() * tiny(60D), 1 - abs(r()) * tiny(50D), abs(r()) * tiny(50D) - 1])            # [-1, 1]
+        inside = filter(x -> abs(x) < 1, inside)
+        huge = many(() -> [r() * big(2.0)^rand(rng, 1:3000)])
+        worst(w, v) = maximum(ulps(p, q) for (p, q) in zip(w, v))
+        report = String[]
+        for (f, x) in ((expm1, any_size), (log1p, vcat(positive, inside)), (log2, positive), (log10, positive), (cbrt, vcat(any_size, huge)), (exp2, any_size), (exp10, any_size),
+            (sinh, any_size), (cosh, any_size), (tanh, vcat(any_size, huge)), (asinh, vcat(any_size, huge)), (acosh, filter(>=(1), positive)), (atanh, inside),
+            (atan, vcat(any_size, huge)), (asin, inside), (acos, inside))
+            y = f.(exact.(x))
+            e1, e8 = worst(f.(x), y), worst(batchmap!(f, similar(WideVector(x)), WideVector(x)), y)
+            push!(report, "$f $(round(max(e1, e8); digits=2))")
+            @test max(e1, e8) <= 0.6
+        end
+        x, y = vcat(any_size, huge), shuffle(rng, vcat(any_size, huge))
+        for (f, bound) in ((atan, 0.6), (hypot, 3))
+            z = f.(exact.(x), exact.(y))
+            e = max(worst(f.(x, y), z), worst(batchmap!(f, similar(WideVector(x)), WideVector(x), WideVector(y)), z))
+            push!(report, "$f(x, y) $(round(e; digits=2))")
+            @test e <= bound
+        end
+        println(rpad(T, 14), " largest error in units of eps: ", join(report, ", "))
+        b = filter(!iszero, y)
+        @test all(rem(p, q) == T(rem(exact(p), exact(q))) for (p, q) in zip(x, b) if iszero(p) || abs(exponent(p) - exponent(q)) < 100)
+    end
+    o, x, n = zero(T), T(2), T(NaN)
+    @test all(iszero(f(o)) for f in (expm1, log1p, cbrt, sinh, tanh, asinh, atanh, atan, asin)) && cosh(o) == 1 && iszero(acosh(one(T))) && iszero(acos(one(T)))
+    @test all(isnan(f(n)) && isnan(f(WideVec(n))[1]) for f in (expm1, log1p, log2, log10, cbrt, exp2, exp10, sinh, cosh, tanh, asinh, acosh, atanh, atan, asin, acos))
+    @test all(log2(x^k) == k for k in -9:9) && all(log10(T(10)^k) == k for k in 0:9) && all(cbrt(T(k)^3) == k for k in -9:9) && all(cbrt(T(2)^(3k)) == T(2)^k for k in -99:99)
+    @test all(log2(T(2)^k) == k for k in -999:7:999) && all((T(k)^2)^0.5 == k && (T(k)^-2)^-0.5 == k for k in 1:99) && all((T(2)^4k)^0.25 == T(2)^k for k in -99:99) && atanh(tanh(o)) == 0
+    @test atan(o, x) == 0 && atan(o, o) == 0 && atan(x, o) == acos(o) && atan(o, -x) == acos(-one(T)) && atan(-x, o) == asin(-one(T)) && abs(4atan(one(T)) - T(π)) <= eps(T(π))
+    @test tanh(T(2)^3000) == 1 && tanh(-T(2)^3000) == -1 && expm1(-T(2)^3000) == -1 && isnan(sinh(T(2)^3000))
+    for (f, v) in ((log1p, -x), (log2, -x), (log10, -x), (acosh, o), (acosh, -T(2)^500), (atanh, x), (asin, x), (acos, -x))
+        @test_throws DomainError f(v)
+        @test isnan(f(WideVec(v))[1])
+    end
+end
+
+@testset "neighbours, remainders, random and complex numbers: $T" for T in TYPES
+    x = T(2) / 3
+    @test all(prevfloat(v) < v < nextfloat(v) && nextfloat(prevfloat(v)) == v == prevfloat(nextfloat(v)) for v in (x, -x, one(T), -one(T), T(2)^52, T(2)^-52, T(floatmax(Float64))))
+    @test nextfloat(one(T)) == 1 + eps(T) && nextfloat(x, 3) == nextfloat(nextfloat(nextfloat(x))) && prevfloat(zero(T)) < 0 < nextfloat(zero(T))
+    @test all(((m, e) = frexp(v); 0.5 <= abs(m) < 1 && ldexp(m, e) == v && 1 <= abs(significand(v)) < 2) for v in (x, -x, one(T), T(1000), T(2)^-300))
+    @test mod(-T(7), T(3)) == 2 && rem(-T(7), T(3)) == -1 && fld(-T(7), T(3)) == -3 && mod(x, 1) == x && rem(T(2)^10_000_000, T(7)) == powermod(2, 10_000_000, 7) && isnan(mod(x, 0)) && modf(T(-2.5)) == (-0.5, -2)
+    r = rand(MersenneTwister(1), T, 1000)
+    @test all(valid, r) && all(v -> 0 <= v < 1, r) && abs(sum(r) / 1000 - 0.5) < 0.05 && rand(T) isa T
+    z = complex(-x, x / 7)
+    @test abs(sqrt(z)^2 - z) < 8eps(T) && abs(exp(log(z)) - z) < 16eps(T) && abs(sin(z)^2 + cos(z)^2 - 1) < 32eps(T) && abs(sqrt(complex(-x)) - im * sqrt(x)) < 2eps(T)
+end
+
+@testset "comparisons of eight: $T" for T in TYPES
+    rng = MersenneTwister(8)
+    a = [sample(rng, T) for _ in 1:400]
+    b = [i % 5 == 0 ? near(rng, a[i]) : i % 7 == 0 ? a[i] : i % 11 == 0 ? T(NaN) : sample(rng, T) for i in 1:400]
+    pick_one(op) = (x, y) -> ifelse(op(x, y), x + 1, y)
+    y = similar(WideVector(a))
+    for f in (pick_one(<), pick_one(<=), pick_one(==), pick_one(>), pick_one(>=), min, max)
+        @test all(isequal.(batchmap!(f, y, WideVector(a), WideVector(b)), f.(a, b)))
+    end
+    A = WideVector(a)
+    total = WideVec(zero(T))
+    for g in 1:WideFloats.groups(A)
+        keep = ntuple(l -> 11 <= 8(g - 1) + l <= 397, 8)
+        total += ifelse(keep, abs(WideFloats.loadgroup(A, g)), zero(total))
+    end
+    @test abs(sum(total) - sum(abs, a[11:397])) <= 400eps(T) * sum(total)
+    v = WideVec(T(3))
+    @test all(v > 2) && !any(1 > v) && abs2(v)[1] == 9 && (zero(v) + one(v))[2] == 1
+end
+
 @testset "generic linear algebra: $T" for T in (Wide256, Wide512)
     rng = MersenneTwister(4)
     H = [T(1) / (i + j - 1) for i in 1:20, j in 1:20]         # Hilbert matrix, condition number about 1e28
@@ -176,12 +267,12 @@ end
 end
 
 @testset "no heap allocation" begin
-    f(a, b) = log(sqrt(a * b + a) / b) + exp(a) + tan(b) + a^b
+    f(a, b) = log(sqrt(a * b + a) / b) + exp(a) + tan(b) + a^b + tanh(a) + atan(a, b)
     a, b = Wide512(2), Wide512(3)
     f(a, b)
     @test (@allocated f(a, b)) == 0
     A = WideVector([a for _ in 1:64])
-    g!(A) = batchmap!((x, y) -> exp(-abs(x * y)) + log(abs(x)) + sin(x) * cos(y) + abs(x)^y, A, A, A)
+    g!(A) = batchmap!((x, y) -> tanh(y) + atan(x, y) + exp(-abs(x * y)) + log(abs(x)) + sin(x) * cos(y) + abs(x)^y, A, A, A)
     g!(A)
     @test (@allocated g!(A)) == 0
 end

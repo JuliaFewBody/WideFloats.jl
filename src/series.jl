@@ -62,6 +62,10 @@ end
 # k times a constant with H digits of the fraction, as H + 2 columns (two of the integer part); |k| < 2^51
 named_constant(::Val{:ln2}) = log(big(2.0))
 named_constant(::Val{:halfpi}) = big(pi) / 2
+named_constant(::Val{:pi}) = big(pi)
+named_constant(::Val{:inv_ln2}) = 1 / log(big(2.0))
+named_constant(::Val{:inv_ln10}) = 1 / log(big(10.0))
+named_constant(::Val{:third}) = 1 / big(3.0)
 @generated function times_constant(::Val{name}, k, ::Val{H}, ::Type{U}) where {name,H,U}
     c = with_guard(() -> fixed_digits(named_constant(Val(name)), H + 1), H)
     return :(Base.@_inline_meta; t = combine(($(Float64.(c)),), (int2float(k),), U); $(Expr(:tuple, [:(t[$j]) for j in 2:H+3]...)))

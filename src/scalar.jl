@@ -99,10 +99,33 @@ end
 WideFloat{D}(x::Base.BitInteger64) where {D} = from_small(WideFloat{D}, UInt64(unsigned(abs(widen(x)))), 0, x < 0)
 WideFloat{D}(x::Bool) where {D} = x ? one(WideFloat{D}) : zero(WideFloat{D})
 WideFloat{D}(x::Integer) where {D} = from_integer(WideFloat{D}, abs(BigInt(x)), 0, x < 0)
+# The C structure of an MPFR number: 0.m * 2^exp with m in 64-bit words, the highest bit set
+struct MPFRHeader
+    prec::Clong
+    sign::Cint
+    exp::Clong
+    d::Ptr{UInt64}
+end
 function WideFloat{D}(x::BigFloat) where {D}
     isfinite(x) || return nan(WideFloat{D})
-    m, p, _ = Base.decompose(x)
-    return from_integer(WideFloat{D}, abs(m), p, x < 0)
+    iszero(x) && return zero(WideFloat{D})
+    ref = Base.cconvert(Ref{BigFloat}, x)
+    GC.@preserve ref begin
+        h = unsafe_load(Ptr{MPFRHeader}(Base.unsafe_convert(Ref{BigFloat}, ref)))
+        n = cld(h.prec, 64)
+        e = cld(h.exp, BITS)
+        low = 64n - h.exp + BITS * (e - D)                      # bits of m below the last digit
+        up = low > 0 && isodd(word_bits(h.d, n, low - 1))
+        c, over = carry(ntuple(k -> (@inline; signedint(word_bits(h.d, n, low + BITS * (k - 1))) + (k == 1 && up)), Val(D)), UInt64)
+    end
+    s = h.sign < 0 ? -1 : 0
+    return WideFloat{D}(over == 0 ? Core1{D}(c, e, s) : Core1{D}(one_digit(Core1{D}, 1).d, e + 1, s))
+end
+# 52 bits from bit i on (counted from 0) of n words
+@inline function word_bits(d::Ptr{UInt64}, n, i)
+    q, r = i >> 6, i & 63
+    word(j) = 0 <= j < n ? unsafe_load(d, j + 1) : UInt64(0)
+    return ((word(q) >> r) | ((word(q + 1) << 1) << (63 - r))) & MASK
 end
 WideFloat{D}(x::Rational) where {D} = WideFloat{D}(BigFloat(x; precision=BITS * D + 64))
 WideFloat{D}(x::AbstractIrrational) where {D} = WideFloat{D}(BigFloat(x; precision=BITS * D + 64))
@@ -118,12 +141,37 @@ function integer_parts(a::WideFloat{D}) where {D}
     end
     return signbit(a) ? -n : n, iszero(a) ? 0 : BITS * (a.c.e - D)
 end
-function Base.BigFloat(a::WideFloat, r::RoundingMode=RoundNearest; precision::Integer=Base.precision(BigFloat))
-    isnan(a) && return BigFloat(NaN; precision)
-    n, p = integer_parts(a)
-    z = BigFloat(n, r; precision)
-    ccall((:mpfr_mul_2si, Base.MPFR.libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Clong, Base.MPFR.MPFRRoundingMode), z, z, p, r)
+# The words of the number are put together on the stack; MPFR rounds.
+function Base.BigFloat(a::WideFloat{D}, r::RoundingMode=RoundNearest; precision::Integer=Base.precision(BigFloat)) where {D}
+    z = BigFloat(; precision)
+    if isnan(a) || iszero(a)
+        ccall((:mpfr_set_d, Base.MPFR.libmpfr), Cint, (Ref{BigFloat}, Cdouble, Base.MPFR.MPFRRoundingMode), z, isnan(a) ? NaN : 0.0, r)
+        return z
+    end
+    sh = leading_zeros(a.c.d[D]) - (64 - BITS)
+    words = Ref(to_words(a.c.d, sh))
+    GC.@preserve words begin
+        h = Ref(MPFRHeader(64 * length(words[]), signbit(a) ? -1 : 1, BITS * a.c.e - sh, Ptr{UInt64}(pointer_from_objref(words))))
+        ccall((:mpfr_set, Base.MPFR.libmpfr), Cint, (Ref{BigFloat}, Ref{MPFRHeader}, Base.MPFR.MPFRRoundingMode), z, h, r)
+    end
     return z
+end
+# D digits times 2^sh as words, aligned at the top
+@generated function to_words(d::NTuple{D,UInt64}, sh) where {D}
+    n = cld(BITS * D, 64)
+    q = quote
+        Base.@_inline_meta
+        z = UInt64(0)
+    end
+    for k in 0:D                        # digits after the shift
+        push!(q.args, :($(Symbol(:x, k)) = $(k == 0 ? :z : :(shifted_digit(d, $k, sh)))))
+    end
+    word(i) = begin                     # bits 64 i ... 64 i + 63, bit 0 being 64 n - 52 D below the last digit
+        low = 64i - (64n - BITS * D)
+        foldl((u, k) -> (s = BITS * (k - 1) - low; -BITS < s < 64 ? :($u | $(s >= 0 ? :($(Symbol(:x, k)) << $s) : :($(Symbol(:x, k)) >> $(-s)))) : u), 1:D; init=:z)
+    end
+    push!(q.args, Expr(:tuple, [word(i) for i in 0:n-1]...))
+    return q
 end
 exact_big(a::WideFloat{D}) where {D} = BigFloat(a; precision=BITS * D)
 function Base.Float64(a::WideFloat{D}) where {D}
@@ -152,6 +200,36 @@ function Base.ldexp(a::T, n::Integer) where {T<:WideFloat}
     m, p = integer_parts(a)
     return from_integer(T, abs(m), p + n, signbit(a))
 end
+
+# The neighbour one unit in the last digit away from zero (step 1) or towards it (step -1)
+function neighbour(a::WideFloat{D}, step) where {D}
+    (isnan(a) || iszero(a)) && return a
+    n = (abs(integer_parts(a)[1])) + step
+    p = BITS * (a.c.e - D)
+    n >> (BITS * (D - 1)) == 0 && return from_integer(WideFloat{D}, (big(1) << (BITS * D)) - 1, p - BITS, signbit(a))         # one digit shorter: finer steps
+    return from_integer(WideFloat{D}, n, p, signbit(a))
+end
+function Base.nextfloat(a::WideFloat, n::Integer=1)
+    for _ in 1:abs(n)
+        a = iszero(a) ? (n < 0 ? -floatmin(a) : floatmin(a)) : neighbour(a, signbit(a) == (n < 0) ? 1 : -1)
+    end
+    return a
+end
+Base.prevfloat(a::WideFloat, n::Integer=1) = nextfloat(a, -n)
+Base.frexp(a::WideFloat) = isnan(a) || iszero(a) ? (a, 0) : (n = exponent(a) + 1; (ldexp(a, -n), n))
+Base.significand(a::WideFloat) = isnan(a) || iszero(a) ? a : ldexp(a, -exponent(a))
+Base.modf(a::WideFloat) = (i = trunc(a); (a - i, i))
+# Exact
+function Base.rem(a::T, b::T) where {T<:WideFloat}
+    (isnan(a) || isnan(b) || iszero(b)) && return nan(T)
+    abs(a) < abs(b) && return a
+    (m, p), (n, q) = integer_parts(abs(a)), integer_parts(abs(b))
+    r = p >= q ? mod(m * powermod(big(2), p - q, n), n) : mod(m, n << (q - p))
+    return from_integer(T, r, min(p, q), signbit(a))
+end
+Random.rand(rng::Random.AbstractRNG, ::Random.SamplerTrivial{Random.CloseOpen01{WideFloat{D}}}) where {D} =
+    WideFloat{D}(Core1{D}(normalize_digits(ntuple(_ -> rand(rng, UInt64) & MASK, Val(D)), 0, 0)...))
+Random.Sampler(::Type{R}, ::Type{T}, n::Random.Repetition) where {R<:Random.AbstractRNG,T<:WideFloat} = Random.SamplerTrivial(Random.CloseOpen01{T}())
 
 Base.promote_rule(::Type{WideFloat{D}}, ::Type{<:Union{Integer,Float16,Float32,Float64,Rational,AbstractIrrational}}) where {D} = WideFloat{D}
 Base.promote_rule(::Type{WideFloat{D}}, ::Type{WideFloat{H}}) where {D,H} = WideFloat{max(D, H)}

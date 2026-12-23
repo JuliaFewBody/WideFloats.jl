@@ -1,9 +1,10 @@
 """
     WideVec{D}
 
-Eight `WideFloat{D}` numbers that are computed together, each with its own sign and exponent. Supports `+ - * / ^`, `sqrt`, `exp`,
-`log`, `sin`, `cos`, `sincos`, `tan`, `abs` and `inv`. Where one number would throw a `DomainError`, as in the square root of a
-negative number, the result is `NaN`. `WideVec(x)` repeats one number, `x[i]` reads one of the eight.
+Eight `WideFloat{D}` numbers that are computed together, each with its own sign and exponent. Supports arithmetic, powers, and the
+elementary functions listed in the README. Comparisons give eight `Bool`s, to be used as in `ifelse(x < y, x, y)`. Where one
+number would throw a `DomainError`, as in the square root of a negative number, the result is `NaN`. `WideVec(x)` repeats one
+number, `x[i]` reads one of the eight.
 """
 struct WideVec{D}
     c::Core8{D}
@@ -14,6 +15,8 @@ lane(c::Core8{D}, i) where {D} = Core1{D}(map(d -> d[i], c.d), c.e[i], c.s[i])
 join_lanes(c::NTuple{8,Core1{D}}) where {D} = Core8{D}(ntuple(k -> VU(map(x -> x.d[k], c)), Val(D)), VI(map(x -> x.e, c)), VI(map(x -> x.s, c)))
 Base.length(::WideVec) = 8
 Base.copy(x::WideVec) = x
+Base.zero(::WideVec{D}) where {D} = WideVec(zero(WideFloat{D}))
+Base.one(::WideVec{D}) where {D} = WideVec(one(WideFloat{D}))
 for (op, f) in ((:+, :add), (:-, :sub), (:*, :mul), (:/, :divcore))
     @eval @inline Base.$op(a::WideVec{D}, b::WideVec{D}) where {D} = WideVec{D}($f(a.c, b.c))
     @eval @inline Base.$op(a::WideVec{D}, b::Real) where {D} = $op(a, WideVec(WideFloat{D}(b)))
@@ -21,7 +24,22 @@ for (op, f) in ((:+, :add), (:-, :sub), (:*, :mul), (:/, :divcore))
 end
 @inline Base.:-(a::WideVec{D}) where {D} = WideVec{D}(negcore(a.c))
 @inline Base.abs(a::WideVec{D}) where {D} = WideVec{D}(Core8{D}(a.c.d, a.c.e, VI(0)))
+Base.abs2(a::WideVec{D}) where {D} = WideVec{D}(square(a.c))
 Base.inv(a::WideVec) = 1 / a
+# Comparisons give eight Bools, for `ifelse`.
+Base.isnan(a::WideVec) = a.c.e > ELIM
+Base.:<(a::WideVec{D}, b::WideVec{D}) where {D} = (sub(a.c, b.c).s != VI(0)) & !isnan(a) & !isnan(b)
+Base.:(==)(a::WideVec{D}, b::WideVec{D}) where {D} = (sub(a.c, b.c).d[D] == VU(0)) & !isnan(a) & !isnan(b)
+Base.:<=(a::WideVec{D}, b::WideVec{D}) where {D} = (a < b) | (a == b)
+for op in (:<, :<=, :(==))
+    @eval Base.$op(a::WideVec{D}, b::Real) where {D} = $op(a, WideVec(WideFloat{D}(b)))
+    @eval Base.$op(a::Real, b::WideVec{D}) where {D} = $op(WideVec(WideFloat{D}(a)), b)
+end
+Base.ifelse(m::Vec{8,Bool}, a::WideVec{D}, b::WideVec{D}) where {D} = WideVec{D}(pick(m, a.c, b.c))
+Base.ifelse(m::NTuple{8,Bool}, a::WideVec{D}, b::WideVec{D}) where {D} = ifelse(Vec{8,Bool}(m), a, b)
+Base.sum(a::WideVec) = ((a[1] + a[2]) + (a[3] + a[4])) + ((a[5] + a[6]) + (a[7] + a[8]))
+Base.min(a::WideVec{D}, b::WideVec{D}) where {D} = ifelse((a < b) | isnan(a), a, b)
+Base.max(a::WideVec{D}, b::WideVec{D}) where {D} = ifelse((b < a) | isnan(a), a, b)
 Base.sqrt(a::WideVec{D}) where {D} = WideVec{D}(sqrtcore(a.c))
 Base.muladd(a::WideVec, b::WideVec, c::WideVec) = a * b + c
 
@@ -66,13 +84,35 @@ Base.@propagate_inbounds function Base.setindex!(x::WideVector{D}, v, i::Int) wh
     return x
 end
 
+"""
+    groups(x::WideVector)
+
+The number of groups of eight in `x`. Element `i` is number `l` of group `g` with `i = 8(g - 1) + l`; the last group is filled up with
+zeros. For loops that [`batchmap!`](@ref) cannot express, such as sums, use this with [`loadgroup`](@ref) and [`storegroup!`](@ref).
+"""
 groups(x::WideVector) = size(x.d, 3)
+"""
+    loadgroup(x::WideVector, g)
+
+Group `g` of `x` as a [`WideVec`](@ref). `g` is not checked.
+
+    total = WideVec(zero(Wide512))
+    for g in 1:WideFloats.groups(x)
+        total += exp(WideFloats.loadgroup(x, g))        # of the zeros in the last group, too
+    end
+    sum(total)                                          # one number
+"""
 @inline function loadgroup(x::WideVector{D}, g) where {D}
     GC.@preserve x begin
         d = ntuple(k -> (@inline; vload(VU, pointer(x.d) + 64 * ((k - 1) + D * (g - 1)))), Val(D))
         return WideVec{D}(Core8{D}(d, vload(VI, pointer(x.e) + 64 * (g - 1)), vload(VI, pointer(x.s) + 64 * (g - 1))))
     end
 end
+"""
+    storegroup!(x::WideVector, v::WideVec, g)
+
+Write `v` to group `g` of `x`. `g` is not checked.
+"""
 @inline function storegroup!(x::WideVector{D}, v::WideVec{D}, g) where {D}
     GC.@preserve x begin
         ntuple(k -> (@inline; (vstore(v.c.d[k], pointer(x.d) + 64 * ((k - 1) + D * (g - 1))); nothing)), Val(D))

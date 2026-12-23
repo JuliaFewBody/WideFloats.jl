@@ -30,6 +30,13 @@ end
 end
 # Digits as signed columns with an empty one on top
 @inline with_sign(x::NTuple{L}, s::I) where {L,I} = ntuple(j -> (@inline; j > L ? I(0) : (signedint(x[min(j, L)]) ⊻ s) - s), Val(L + 1))
+# r (1 + p), or r (1 - p) with s = -1, for a fraction p
+@inline function times_one_plus(r::Core{D,U,I}, p::Digits{D,U}, s) where {D,U,I}
+    return from_columns(add_columns(with_sign(r.d, r.s), with_sign(fixmul(r.d, p), r.s ⊻ s)), r.e + 1, Val(D), U)
+end
+# r^2 as a fraction, |r| < 1, and 1 - v for a fraction v
+@inline fixed_square(r::Core{D,U,I}) where {D,U,I} = (r2 = square(r); shiftdown(r2.d, max(-r2.e, I(0))))
+@inline one_minus(v::Digits{D,U}) where {D,U} = (I = itype(U); from_columns(ntuple(j -> (@inline; j == D + 1 ? I(1) : -signedint(v[min(j, D)])), Val(D + 1)), I(1), Val(D), U))
 
 function expcore(a::Core{D,U,I}) where {D,U,I}
     F = ftype(U)
@@ -96,12 +103,9 @@ function logcore(a::Core{D,U,I}) where {D,U,I}
     # E = X p1 p2 2^24 - 2^24, exactly; the logarithm of 1 + E / 2^24 is 2 atanh(u) with u = E / (2^25 + E)
     t = combine((map(tofloat, x),), (p,), U)
     E = from_columns(ntuple(k -> (@inline; k == D + 1 ? t[k] - 2^24 : t[k]), Val(D + 1)), I(1), Val(D), U)
-    u = divcore(E, add(Core{D,U,I}(ntuple(k -> (@inline; U(k == D ? 2^25 : 0)), Val(D)), I(1), I(0)), E))
-    u2 = square(u)
-    v = shiftdown(u2.d, max(-u2.e, I(0)))
-    q = fixmul(u.d, atanh_series(v))
-    w = shift_columns(with_sign(ntuple(k -> (@inline; q[k] + u.d[k]), Val(D)), u.s), 1)
-    small = from_columns(w, u.e + 1, Val(D), U)
+    u = divcore(E, add(one_digit(typeof(E), 2^25), E))
+    half = times_one_plus(u, atanh_series(fixed_square(u)), I(0))
+    small = add(half, half)
     # the rest: K ln 2 - log p1 - log p2
     k = 52a.e - signedint(sh) - vifelse(j < I(27), I(1), I(0))
     logs = add_columns(signedint(lookup_digits(log1_table(Val(D)), j, Val(D + 1))), signedint(lookup_digits(log2_table(Val(D)), i, Val(D + 1))))
@@ -147,13 +151,12 @@ function sincoscore(a::Core{D,U,I}) where {D,U,I}
     p, vz = trig_series(fixsquare(z))
     sz = carry(sub_columns(signedint(z), signedint(fixmul(z, p))), U)[1]
     s, v = angle_tables((sz, vz), x[D], Val(trig_tables(D)))
-    sinr = from_columns(signedint(s), I(0), Val(D), U)
+    sinr = flip_sign(from_columns(signedint(s), I(0), Val(D), U), r.s)
     tiny = (x[D] >> (BITS - TABLE_BITS * trig_tables(D))) == U(0)   # fixed point would lose digits; here z = |r|
     if anylane(tiny)
-        sinr = pick(tiny, from_columns(sub_columns(signedint(r.d), signedint(fixmul(r.d, p))), r.e, Val(D), U), sinr)
+        sinr = pick(tiny, times_one_plus(r, p, I(-1)), sinr)
     end
-    sinr = Core{D,U,I}(sinr.d, sinr.e, vifelse(sinr.d[D] == U(0), I(0), r.s))
-    cosr = from_columns(ntuple(j -> (@inline; j == D + 1 ? I(1) : -signedint(v[min(j, D)])), Val(D + 1)), I(1), Val(D), U)
+    cosr = one_minus(v)
     odd = (k & 1) != I(0)
     sina = flip_sign(pick(odd, cosr, sinr), -((k >> 1) & 1) ⊻ a.s)
     cosa = flip_sign(pick(odd, sinr, cosr), -(((k + 1) >> 1) & 1))
@@ -183,7 +186,16 @@ function powcore(a::Core{D,U,I}, b::Core{D,U,I}) where {D,U,I}
     r = pick(zero_a, zerocore(typeof(a)), flip_sign(r, vifelse(odd, a.s, I(0))))
     return pick(nan & !zero_b, nancore(typeof(a)), pick(zero_b, onecore(typeof(a)), r))
 end
-@inline resize_rounded(a::Core{L,U,I}, ::Val{D}) where {L,U,I,D} = (r = round_last(a.d, a.e); pick((a.e > ELIM) | (a.d[L] == U(0)), resize(a, Val(D)), Core{D,U,I}(r.d, r.e, a.s)))
+# A result within 16 units of the relative precision B^(-D) of a number with a digit less becomes that number. This is far below eps and
+# makes results such as 8^(1/3) = 2 exact.
+@inline function resize_rounded(a::Core{L,U,I}, ::Val{D}) where {L,U,I,D}
+    r = round_last(a.d, a.e)
+    tol = r.d[D] >> (BITS - 4)
+    t, c = carry(ntuple(k -> (@inline; signedint(k == 1 ? r.d[1] + tol : r.d[k])), Val(D)), U)
+    short = Core{D,U,I}(ntuple(k -> (@inline; k == 1 ? U(0) : k == D ? t[D] | reinterpret(U, c) : t[k]), Val(D)), r.e + c, I(0))
+    res = pick(t[1] <= tol << 1, short, r)
+    return pick((a.e > ELIM) | (a.d[L] == U(0)), resize(a, Val(D)), Core{D,U,I}(res.d, res.e, a.s))
+end
 # Whether b is an integer, and an odd one
 @generated function parity(b::Core{D,U,I}) where {D,U,I}
     q = quote

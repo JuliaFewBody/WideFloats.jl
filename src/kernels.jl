@@ -28,7 +28,6 @@ ftype(::Type{VU}) = VF
 @inline signedint(x::U) where {U} = reinterpret(itype(U), x)
 @inline signedint(x::NTuple{L}) where {L} = ntuple(k -> (@inline; signedint(x[k])), Val(L))        # map is slow above 31 digits
 @inline zero_digits(::Type{U}, ::Val{H}) where {U,H} = ntuple(_ -> (@inline; U(0)), Val(H))
-@inline one_digits(::Type{U}, ::Val{H}) where {U,H} = ntuple(k -> (@inline; U(k == H ? 1 : 0)), Val(H))        # top digit 1
 # H digits from z places below the top (or above it, z < 0) downwards; zeros where there are none
 @inline function topdigits(a::NTuple{L,U}, ::Val{H}, ::Val{z}=Val(0)) where {L,U,H,z}
     return ntuple(k -> (@inline; 1 <= k + L - z - H <= L ? a[clamp(k + L - z - H, 1, L)] : U(0)), Val(H))
@@ -227,9 +226,11 @@ inlined(D, ::Type{VU}) = D <= 12
 
 # ---- division and square root (Newton) --------------------------------------------------------------------------------------------
 @inline resize(a::Core{D,U,I}, ::Val{H}) where {D,U,I,H} = Core{H,U,I}(topdigits(a.d, Val(H)), a.e, a.s)
-@inline onecore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digits(U, Val(D)), I(1), I(0))
+@inline onecore(::Type{Core{D,U,I}}) where {D,U,I} = one_digit(Core{D,U,I}, 1)
+# The integer n < 2^52
+@inline one_digit(::Type{Core{D,U,I}}, n) where {D,U,I} = Core{D,U,I}(ntuple(k -> (@inline; U(k == D ? n : 0)), Val(D)), I(1), I(0))
 @inline zerocore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(zero_digits(U, Val(D)), I(EZERO), I(0))
-@inline nancore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digits(U, Val(D)), I(ENAN), I(0))
+@inline nancore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digit(Core{D,U,I}, 1).d, I(ENAN), I(0))
 # A value good to H digits has a relative error near B^(1-H), and a Newton step squares it.
 step_digits(D) = cld(D + 1, 2)          # start of a step that ends with D digits
 last_digits(D) = min(D, D ÷ 2 + 2)      # start of the last step, with one digit to spare so that exact results come out exact
