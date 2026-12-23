@@ -43,7 +43,7 @@ ulps(x::T, y::BigFloat) where {T} = iszero(y) ? (iszero(x) ? 0.0 : Inf) : Float6
         end
         @test ok
         println(rpad(T, 14), " largest error in units of eps: ", join(("$op $(round(worst[op]; digits=2))" for op in (+, -, *, /, sqrt)), ", "))
-        @test all(<=(4), values(worst))
+        @test worst[+] <= 1 && worst[-] <= 1 && worst[*] <= 1.01 && worst[/] <= 0.501 && worst[sqrt] <= 0.501
     end
 end
 
@@ -86,7 +86,7 @@ end
 @test widefloat(212) == widefloat(256) == Wide256 && widefloat(512) == Wide512 && widefloat(1024) == Wide1024
 @test Wide512(Wide256(3) / 7) == Wide256(3) / 7 && isbitstype(Wide512)
 
-@testset "eight at a time equals one at a time: $T" for T in TYPES
+@testset "eight at a time agrees with one at a time: $T" for T in TYPES
     rng = MersenneTwister(3)
     n = 403
     a = [sample(rng, T) for _ in 1:n]
@@ -95,10 +95,16 @@ end
     same(x, y) = all(isequal.(x, y))
     @test same(A, a) && length(similar(A)) == n
     y = similar(A)
-    for f in (+, -, *, /, (x, y) -> x + 3 * y, (x, y) -> abs(x) - y)
+    for f in (+, -, *, (x, y) -> x + 3 * y, (x, y) -> abs(x) - y)
         @test same(batchmap!(f, y, A, B), f.(a, b))
     end
-    @test same(batchmap!(x -> sqrt(abs(x)), y, A), sqrt.(abs.(a)))
+    # Division and square root use another method than for one number, so they are checked against the exact values.
+    setprecision(BigFloat, 8 * 52 * digits_of(T)) do
+        batchmap!(/, y, A, B)
+        @test all(isnan(r) ? isnan(q) || iszero(q) : ulps(r, exact(p) / exact(q)) <= 1 for (r, p, q) in zip(y, a, b))
+        batchmap!(x -> sqrt(abs(x)), y, A)
+        @test all(ulps(r, sqrt(exact(abs(p)))) <= 1 for (r, p) in zip(y, a))
+    end
     @test all(isnan(r) == (x < 0) for (r, x) in zip(batchmap!(sqrt, y, A), a))
     @test_throws DimensionMismatch batchmap!(-, y, WideVector{digits_of(T)}(undef, 3))
 end

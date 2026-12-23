@@ -42,8 +42,8 @@ batchmap!((w, v) -> w + a * v, w, w, v)       # eight elements at a time
 ## Accuracy and limits
 
 - Numbers have base-2^52 digits, and every number has its own 64-bit exponent.
-- `+ - * / sqrt` are not correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`.
-- One number at a time and eight at a time give identical results.
+- Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, and half an `eps` for `/` and `sqrt` of single numbers.
+- `+ - *` give identical results one at a time and eight at a time; `/` and `sqrt` may differ in the last unit.
 - There is no `Inf`: division by zero, `Inf`, and `NaN` all become `NaN`. The square root of a negative number throws a `DomainError` for one number and is `NaN` in a group of eight.
 - `exp`, `log`, and the trigonometric functions are not available yet.
 
@@ -53,13 +53,11 @@ Nanoseconds per number on one core of an Intel Xeon W-2155 (AVX-512), 256 number
 
 | Operation | 512 bits: `BigFloat` | one at a time | eight at a time | 1024 bits: `BigFloat` | one at a time | eight at a time |
 |---|---|---|---|---|---|---|
-| `x + y` | 29 | 27 | 5.1 | 42 | 67 | 14 |
-| `x * y` | 71 | 52 | 13 | 171 | 157 | 48 |
-| `y + a * x` | 91 | 77 | 16 | 202 | 202 | 55 |
-| `x / y` | 149 | 327 | 62 | 261 | 767 | 186 |
-| `sqrt(x)` | 272 | 375 | 65 | 436 | 877 | 192 |
-
-Division and square root of single numbers are slower than in MPFR.
+| `x + y` | 29 | 29 | 5.3 | 42 | 62 | 14 |
+| `x * y` | 72 | 56 | 11 | 168 | 153 | 48 |
+| `y + a * x` | 92 | 75 | 16 | 204 | 202 | 54 |
+| `x / y` | 142 | 168 | 62 | 260 | 368 | 186 |
+| `sqrt(x)` | 271 | 161 | 65 | 434 | 294 | 192 |
 
 ## Development
 

@@ -4,7 +4,7 @@
 A floating-point number with `D` digits of 52 bits and a 64-bit exponent, stored in place (no heap memory). At least `52(D-1)` bits
 are significant: `Wide256 = WideFloat{6}`, `Wide512 = WideFloat{11}`, `Wide1024 = WideFloat{21}`; [`widefloat`](@ref) picks `D`.
 
-Results are not correctly rounded; the relative error of `+ - * / sqrt` is a few units of `eps`. There is no `Inf`: division by
+Results are not correctly rounded; the relative error of `+ - * / sqrt` is about one `eps` at most. There is no `Inf`: division by
 zero gives `NaN`.
 """
 struct WideFloat{D} <: AbstractFloat

@@ -10,6 +10,7 @@ export WideFloat, Wide256, Wide512, Wide1024, widefloat
 export WideVec, WideVector, batchmap!
 
 include("kernels.jl")
+include("longdivision.jl")
 include("scalar.jl")
 include("batch.jl")
 
