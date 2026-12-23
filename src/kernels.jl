@@ -25,6 +25,17 @@ itype(::Type{VU}) = VI
 ftype(::Type{UInt64}) = Float64
 ftype(::Type{VU}) = VF
 
+@inline signedint(x::U) where {U} = reinterpret(itype(U), x)
+@inline signedint(x::NTuple{L}) where {L} = ntuple(k -> (@inline; signedint(x[k])), Val(L))        # map is slow above 31 digits
+@inline zero_digits(::Type{U}, ::Val{H}) where {U,H} = ntuple(_ -> (@inline; U(0)), Val(H))
+@inline one_digits(::Type{U}, ::Val{H}) where {U,H} = ntuple(k -> (@inline; U(k == H ? 1 : 0)), Val(H))        # top digit 1
+# H digits from z places below the top (or above it, z < 0) downwards; zeros where there are none
+@inline function topdigits(a::NTuple{L,U}, ::Val{H}, ::Val{z}=Val(0)) where {L,U,H,z}
+    return ntuple(k -> (@inline; 1 <= k + L - z - H <= L ? a[clamp(k + L - z - H, 1, L)] : U(0)), Val(H))
+end
+# (g B + below) 2^t, t < 52: the upper digit
+@inline shift_left(g::U, below::U, t) where {U} = ((g << t) & MASK) | (below >> (BITS - t))
+
 @inline pick(m, a, b) = vifelse(m, a, b)
 @inline pick(m, a::NTuple{D}, b::NTuple{D}) where {D} = ntuple(k -> (@inline; vifelse(m, a[k], b[k])), Val(D))
 @inline pick(m, a::C, b::C) where {C<:Core} = C(pick(m, a.d, b.d), vifelse(m, a.e, b.e), vifelse(m, a.s, b.s))
@@ -103,64 +114,72 @@ end
 const HI = 2.0^104
 const LO = 1.5 * 2.0^52
 
+# Index pairs (i, s - i) of a column; for a square the pairs with i < s - i, which count twice, and the middle one apart
+function column_pairs(D, s, square)
+    r = max(0, s - D + 1):min(s, D - 1)
+    return square ? ([i for i in r if 2i < s], [i for i in r if 2i == s]) : (collect(r), Int[])
+end
 # Column s of the product: sum of the low parts, and sum of the high parts, which belongs to column s+1.
-@generated function mulcolumn(a::NTuple{D,F}, b::NTuple{D,F}, ::Type{I}, ::Val{s}) where {D,F,I,s}
+@generated function mulcolumn(a::NTuple{D,F}, b::NTuple{D,F}, ::Type{I}, ::Val{s}, ::Val{square}) where {D,F,I,s,square}
     q = quote
         Base.@_inline_meta
         lo = I(0)
         hi = I(0)
     end
-    r = max(0, s - D + 1):min(s, D - 1)
-    for i in r
-        push!(q.args, :(x = a[$(i + 1)]; y = b[$(s - i + 1)]; h = fma(x, y, HI); hi += reinterpret(I, h)))
-        s >= D - 2 && push!(q.args, :(lo += reinterpret(I, fma(x, y, (HI - h) + LO))))
+    for (k, pairs) in enumerate(column_pairs(D, s, square))
+        for i in pairs
+            push!(q.args, :(x = a[$(i + 1)]; y = b[$(s - i + 1)]; h = fma(x, y, HI); hi += reinterpret(I, h)))
+            s >= D - 2 && push!(q.args, :(lo += reinterpret(I, fma(x, y, (HI - h) + LO))))
+        end
+        n = length(pairs)
+        push!(q.args, :(hi -= $(n * reinterpret(Int64, HI)); lo -= $(s >= D - 2 ? n * reinterpret(Int64, LO) : 0)))        # wraps, as the sums do
+        square && k == 1 && push!(q.args, :(hi <<= 1; lo <<= 1))
     end
-    n = length(r)
-    push!(q.args, :((lo - $(s >= D - 2 ? n * reinterpret(Int64, LO) : 0), hi - $(n * reinterpret(Int64, HI)))))        # wraps, as the sums do
+    push!(q.args, :((lo, hi)))
     return q
 end
 # In long numbers each column is a separate function: in one big block the compiler moves most values through memory.
-@inline column(a::NTuple{D}, b::NTuple{D}, ::Type{I}, v::Val) where {D,I} = D <= 12 ? (@inline mulcolumn(a, b, I, v)) : (@noinline mulcolumn(a, b, I, v))
+@inline column(a::NTuple{D}, b::NTuple{D}, ::Type{I}, v, sq) where {D,I} = D <= 12 ? (@inline mulcolumn(a, b, I, v, sq)) : (@noinline mulcolumn(a, b, I, v, sq))
 # Columns D-2 ... 2D-1 of the product. The part left out is below D units of column D-2.
-@generated function mulcolumns(a::NTuple{D,U}, b::NTuple{D,U}) where {D,U}
+@generated function mulcolumns(a::NTuple{D,U}, b::NTuple{D,U}, sq) where {D,U}
     q = quote
         Base.@_inline_meta
         x, y = map(tofloat, a), map(tofloat, b)
     end
     for s in D-3:2D-2
-        push!(q.args, :(($(Symbol(:l, s)), $(Symbol(:h, s + 1))) = column(x, y, itype(U), Val($s))))
+        push!(q.args, :(($(Symbol(:l, s)), $(Symbol(:h, s + 1))) = column(x, y, itype(U), Val($s), sq)))
     end
     push!(q.args, Expr(:tuple, [s == 2D - 1 ? Symbol(:h, s) : :($(Symbol(:l, s)) + $(Symbol(:h, s))) for s in D-2:2D-1]...))
     return q
 end
-# Columns D-2 ... 2D-1 of the product as digits, with half a unit added to the lowest one for rounding.
-@inline function muldigits(a::NTuple{D,U}, b::NTuple{D,U}) where {D,U}
-    t = mulcolumns(a, b)
+# Columns D-2 ... 2D-1 of the product as digits, with half a unit added to the lowest one for rounding. `sq` is Val(true) if a and b
+# are the same.
+@inline function muldigits(a::NTuple{D,U}, b::NTuple{D,U}, sq=Val(false)) where {D,U}
+    t = mulcolumns(a, b, sq)
     return carry(ntuple(k -> (@inline; k == 1 ? t[1] + (Int64(1) << (BITS - 1)) : t[k]), Val(D + 2)), U)[1]
 end
 # One number: 64 x 64 -> 128 bit integer products are faster. Same digits as above, bit for bit: the part taken from column D-3 is
 # rounded in the same way.
-@generated function muldigits(a::NTuple{D,UInt64}, b::NTuple{D,UInt64}) where {D}
+@generated function muldigits(a::NTuple{D,UInt64}, b::NTuple{D,UInt64}, ::Val{square}=Val(false)) where {D,square}
     q = quote
         Base.@_inline_meta
-        c = Int64(1) << (BITS - 1)
+        x, y = map(tofloat, a), map(tofloat, b)
+        w = UInt128((mulcolumn(x, y, Int64, Val($(D - 3)), Val(square))[2] + $(Int64(1) << (BITS - 1))) % UInt64)
     end
-    for i in 0:D-3
-        push!(q.args, :(c += reinterpret(Int64, fma(tofloat(a[$(i + 1)]), tofloat(b[$(D - 2 - i)]), HI)) - $(reinterpret(Int64, HI))))
-    end
-    push!(q.args, :(w = UInt128(c % UInt64)))
     for s in D-2:2D-2
-        for i in max(0, s - D + 1):min(s, D - 1)
-            push!(q.args, :(w += widemul(a[$(i + 1)], b[$(s - i + 1)])))
-        end
+        twice, once = column_pairs(D, s, square)
+        term(i) = :(widemul(a[$(i + 1)], b[$(s - i + 1)]))
+        push!(q.args, :(v = $(foldl((u, i) -> :($u + $(term(i))), twice; init=:(UInt128(0))))))
+        square && push!(q.args, :(v <<= 1))
+        push!(q.args, :(w += $(foldl((u, i) -> :($u + $(term(i))), once; init=:v))))
         push!(q.args, :($(Symbol(:r, s - D + 3)) = (w % UInt64) & MASK; w >>= BITS))
     end
     push!(q.args, :($(Symbol(:r, D + 2)) = w % UInt64), Expr(:tuple, [Symbol(:r, k) for k in 1:D+2]...))
     return q
 end
 
-function mulcore(a::Core{D,U,I}, b::Core{D,U,I}) where {D,U,I}
-    r = muldigits(a.d, b.d)
+function mulcore(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
+    r = muldigits(a.d, b.d, sq)
     z = r[D+2] == U(0)
     d = ntuple(k -> (@inline; vifelse(z, r[k+1], r[k+2])), Val(D))
     e = a.e + b.e + vifelse(z, I(-1), I(0))
@@ -171,12 +190,11 @@ function mulcore(a::Core{D,U,I}, b::Core{D,U,I}) where {D,U,I}
 end
 
 # ---- addition -------------------------------------------------------------------------------------------------------------------
-@inline withguard(d::NTuple{D,U}) where {D,U} = ntuple(k -> (@inline; k == 1 ? U(0) : d[max(k - 1, 1)]), Val(D + 1))
-@inline dropguard(d::NTuple{L,U}) where {L,U} = ntuple(k -> (@inline; d[k+1]), Val(L - 1))
+@inline withguard(d::NTuple{D}) where {D} = topdigits(d, Val(D + 1))
 @inline push_one(r::NTuple{L,U}) where {L,U} = ntuple(k -> (@inline; k == L ? U(1) : r[min(k + 1, L)]), Val(L))
-@inline negated(r::NTuple{L,U}) where {L,U} = ntuple(k -> (@inline; -reinterpret(itype(U), r[k])), Val(L))
-@inline function signed_sum(h::NTuple{L,U}, l::NTuple{L,U}, o, round) where {L,U}
-    return ntuple(k -> (@inline; reinterpret(itype(U), h[k]) + ((reinterpret(itype(U), l[k]) ⊻ o) - o) + (k == 1 ? round : 0)), Val(L))
+@inline negated(r::NTuple{L}) where {L} = ntuple(k -> (@inline; -signedint(r[k])), Val(L))
+@inline function signed_sum(h::NTuple{L}, l::NTuple{L}, o, round) where {L}
+    return ntuple(k -> (@inline; signedint(h[k]) + ((signedint(l[k]) ⊻ o) - o) + (k == 1 ? round : 0)), Val(L))
 end
 
 # `round` is added to the guard digit; it must be 0 unless the exponents of a and of the sum are known to agree.
@@ -193,21 +211,25 @@ function addcore(a::Core{D,U,I}, b::Core{D,U,I}, round::Int64=0) where {D,U,I}
     e2 = vifelse(over, hi.e + 1, hi.e)
     r3, e3, s3 = anylane(r2[D+1] == U(0)) ? normalize_digits(r2, e2, s1) : (r2, e2, s1)
     # A sum can be nonzero in the guard digit only after normalization, which moves it up, so the top digit is always kept.
-    return Core{D,U,I}(dropguard(r3), e3, s3)
+    return Core{D,U,I}(topdigits(r3, Val(D)), e3, s3)
 end
-@inline negcore(a::Core{D,U,I}) where {D,U,I} = Core{D,U,I}(a.d, a.e, vifelse(a.d[D] == U(0), I(0), ~a.s))
+# The sign changes where s is -1; zero has no sign
+@inline flip_sign(a::Core{D,U,I}, s) where {D,U,I} = Core{D,U,I}(a.d, a.e, vifelse(a.d[D] == U(0), I(0), a.s ⊻ s))
+@inline negcore(a::Core) = flip_sign(a, -1)
 
 # Short numbers are inlined; for long ones a call costs little and keeps the compile time down.
 inlined(D, ::Type{UInt64}) = D <= 7
 inlined(D, ::Type{VU}) = D <= 12
-@inline mul(a::Core{D,U}, b::Core{D,U}) where {D,U} = inlined(D, U) ? (@inline mulcore(a, b)) : (@noinline mulcore(a, b))
+@inline mul(a::Core{D,U}, b::Core{D,U}, sq=Val(false)) where {D,U} = inlined(D, U) ? (@inline mulcore(a, b, sq)) : (@noinline mulcore(a, b, sq))
+@inline square(a::Core) = mul(a, a, Val(true))
 @inline add(a::Core{D,U}, b::Core{D,U}, round=0) where {D,U} = inlined(D, U) ? (@inline addcore(a, b, round)) : (@noinline addcore(a, b, round))
 @inline sub(a::Core, b::Core) = add(a, negcore(b))
 
 # ---- division and square root (Newton) --------------------------------------------------------------------------------------------
-@inline resize(a::Core{D,U,I}, ::Val{H}) where {D,U,I,H} = Core{H,U,I}(ntuple(k -> (@inline; k + D - H >= 1 ? a.d[max(k + D - H, 1)] : U(0)), Val(H)), a.e, a.s)
-@inline onecore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(ntuple(k -> (@inline; U(k == D ? 1 : 0)), Val(D)), I(1), I(0))
-@inline nancore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(ntuple(k -> (@inline; U(k == D ? 1 : 0)), Val(D)), I(ENAN), I(0))
+@inline resize(a::Core{D,U,I}, ::Val{H}) where {D,U,I,H} = Core{H,U,I}(topdigits(a.d, Val(H)), a.e, a.s)
+@inline onecore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digits(U, Val(D)), I(1), I(0))
+@inline zerocore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(zero_digits(U, Val(D)), I(EZERO), I(0))
+@inline nancore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digits(U, Val(D)), I(ENAN), I(0))
 # A value good to H digits has a relative error near B^(1-H), and a Newton step squares it.
 step_digits(D) = cld(D + 1, 2)          # start of a step that ends with D digits
 last_digits(D) = min(D, D ÷ 2 + 2)      # start of the last step, with one digit to spare so that exact results come out exact
@@ -242,8 +264,9 @@ function divcore(b::Core{D,U,I}, a::Core{D,U,I}) where {D,U,I}
     return pick(bad, nancore(typeof(a)), pick(b.d[D] == U(0), b, q))
 end
 
+@inline half_digits(d::NTuple{D,U}) where {D,U} = ntuple(k -> (@inline; (d[k] >> 1) | (k < D ? (d[min(k + 1, D)] & 1) << (BITS - 1) : U(0))), Val(D))
 @inline function halve(a::Core{D,U,I}) where {D,U,I}
-    d = ntuple(k -> (@inline; (a.d[k] >> 1) | (k < D ? (a.d[min(k + 1, D)] & 1) << (BITS - 1) : U(0))), Val(D))
+    d = half_digits(a.d)
     z = d[D] == U(0)
     low = (a.d[1] & 1) << (BITS - 1)
     d2 = ntuple(k -> (@inline; vifelse(z, k == 1 ? low : d[max(k - 1, 1)], d[k])), Val(D))
@@ -259,7 +282,7 @@ end
     H = Val(step_digits(D))
     y = rsqrt(resize(a, H))
     Y = resize(y, Val(D))
-    r = sub(onecore(typeof(a)), mul(a, mul(Y, Y)))
+    r = sub(onecore(typeof(a)), mul(a, square(Y)))
     return add(Y, resize(halve(mul(y, resize(r, H))), Val(D)))
 end
 # Negative numbers give NaN.

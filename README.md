@@ -26,7 +26,13 @@ v = WideVector{11}(rand(1000))    # Wide512 is WideFloat{11}
 w = WideVector{11}(rand(1000))
 a = WideVec(x)
 batchmap!((w, v) -> w + a * v, w, w, v)       # eight elements at a time
+batchmap!(v -> exp(-v) * cos(v), w, v)
+batchmap!(v -> v^0.5, w, v)
 ```
+
+## Functions
+
+`+ - * /`, `abs`, `inv`, `sqrt`, `exp`, `log`, `sin`, `cos`, `sincos`, `tan`, and `^` with integer and real exponents work for one number and for eight at a time. For single numbers there are also comparisons, rounding, conversions, and everything that generic Julia code builds from these.
 
 ## Types
 
@@ -42,10 +48,12 @@ batchmap!((w, v) -> w + a * v, w, w, v)       # eight elements at a time
 ## Accuracy and limits
 
 - Numbers have base-2^52 digits, and every number has its own 64-bit exponent.
-- Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, and half an `eps` for `/` and `sqrt` of single numbers.
-- `+ - *` give identical results one at a time and eight at a time; `/` and `sqrt` may differ in the last unit.
-- There is no `Inf`: division by zero, `Inf`, and `NaN` all become `NaN`. The square root of a negative number throws a `DomainError` for one number and is `NaN` in a group of eight.
-- `exp`, `log`, and the trigonometric functions are not available yet.
+- Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, half an `eps` for `exp`, for `x^y`, and for `/` and `sqrt` of single numbers, and at most two `eps` for `log`. This includes `log(x)` close to `x = 1` and `sin`, `cos`, `tan` close to their zeros.
+- `+ - *`, `exp`, `sin` and `cos` give identical results one at a time and eight at a time; `/`, `sqrt`, `log`, `tan` and `x^y` may differ in the last unit.
+- There is no `Inf`: division by zero, `Inf`, and `NaN` all become `NaN`. `exp(x)` is `NaN` for `x >= 2^43` and zero for `x <= -2^43`. `sqrt` and `log` of a negative number, and its powers with an exponent that is not an integer, throw a `DomainError` for one number and are `NaN` in a group of eight.
+- `sin`, `cos` and `tan` are much slower for `abs(x) >= 2^50`, where they use `BigFloat`, and `NaN` from about `abs(x) = 2^52000` on.
+- Other functions, such as `atan` and `sinh`, are not available yet.
+- The first call of these functions for a type compiles for several seconds, at 1024 bits for up to half a minute.
 
 ## Speed
 
@@ -58,6 +66,10 @@ Nanoseconds per number on one core of an Intel Xeon W-2155 (AVX-512), 256 number
 | `y + a * x` | 92 | 75 | 16 | 204 | 202 | 54 |
 | `x / y` | 142 | 168 | 62 | 260 | 368 | 186 |
 | `sqrt(x)` | 271 | 161 | 65 | 434 | 294 | 192 |
+| `exp(x)` | 3927 | 1023 | 293 | 9064 | 3404 | 1017 |
+| `log(x)` | 6180 | 1108 | 326 | 11190 | 3704 | 1176 |
+| `sincos(x)` | 4486 | 1651 | 463 | 8994 | 5394 | 1660 |
+| `x^y` | 11050 | 2690 | 803 | 20692 | 7907 | 2454 |
 
 ## Development
 

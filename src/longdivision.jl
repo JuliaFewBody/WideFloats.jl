@@ -5,7 +5,8 @@
 
 # Remainder w (128 bits) times 1/x as an integer; an error of a few units is allowed
 @inline digit_estimate(w::Int128, xinv::Float64) = unsafe_trunc(Int64, Float64((w >> 48) % Int64) * (2.0^48 * xinv))
-@inline shifted_digit(d::NTuple{D,UInt64}, k, sh) where {D} = (1 <= k <= D ? (d[k] << sh) & MASK : UInt64(0)) | (2 <= k <= D + 1 ? d[k-1] >> (BITS - sh) : UInt64(0))
+# Digit k of d 2^sh
+@inline shifted_digit(d::NTuple{D,U}, k, sh) where {D,U} = shift_left(k <= D ? d[min(k, D)] : U(0), k > 1 ? d[max(k - 1, 1)] : U(0), sh)
 
 # Signed digits q (highest first) times 2^-t -> D digits, rounded to nearest. The digit q[1] may turn out to be 0; then the
 # result starts at q[2] and `moved` is true.

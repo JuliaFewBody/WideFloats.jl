@@ -1,15 +1,19 @@
 """
     WideVec{D}
 
-Eight `WideFloat{D}` numbers that are computed together, each with its own sign and exponent. Supports `+ - * / sqrt`, `abs` and
-`inv`; the square root of a negative number is `NaN`. `WideVec(x)` repeats one number, `x[i]` reads one of the eight.
+Eight `WideFloat{D}` numbers that are computed together, each with its own sign and exponent. Supports `+ - * / ^`, `sqrt`, `exp`,
+`log`, `sin`, `cos`, `sincos`, `tan`, `abs` and `inv`. Where one number would throw a `DomainError`, as in the square root of a
+negative number, the result is `NaN`. `WideVec(x)` repeats one number, `x[i]` reads one of the eight.
 """
 struct WideVec{D}
     c::Core8{D}
 end
 WideVec(x::WideFloat{D}) where {D} = WideVec{D}(Core8{D}(map(VU, x.c.d), VI(x.c.e), VI(x.c.s)))
-Base.getindex(x::WideVec{D}, i::Integer) where {D} = WideFloat{D}(Core1{D}(map(d -> d[i], x.c.d), x.c.e[i], x.c.s[i]))
+Base.getindex(x::WideVec{D}, i::Integer) where {D} = WideFloat{D}(lane(x.c, i))
+lane(c::Core8{D}, i) where {D} = Core1{D}(map(d -> d[i], c.d), c.e[i], c.s[i])
+join_lanes(c::NTuple{8,Core1{D}}) where {D} = Core8{D}(ntuple(k -> VU(map(x -> x.d[k], c)), Val(D)), VI(map(x -> x.e, c)), VI(map(x -> x.s, c)))
 Base.length(::WideVec) = 8
+Base.copy(x::WideVec) = x
 for (op, f) in ((:+, :add), (:-, :sub), (:*, :mul), (:/, :divcore))
     @eval @inline Base.$op(a::WideVec{D}, b::WideVec{D}) where {D} = WideVec{D}($f(a.c, b.c))
     @eval @inline Base.$op(a::WideVec{D}, b::Real) where {D} = $op(a, WideVec(WideFloat{D}(b)))

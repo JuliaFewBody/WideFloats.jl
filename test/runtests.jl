@@ -109,6 +109,62 @@ end
     @test_throws DimensionMismatch batchmap!(-, y, WideVector{digits_of(T)}(undef, 3))
 end
 
+@testset "exp and log: $T" for T in TYPES
+    rng = MersenneTwister(5)
+    D = digits_of(T)
+    setprecision(BigFloat, 52D + 200) do
+        r() = rand(rng, BigFloat) - 0.5
+        tiny(n) = big(2.0)^-rand(rng, 0:n)
+        # ordinary, large, tiny arguments, neighbours of multiples of log(2) and of 1, whole numbers
+        x = T.(vcat([[2r(), 1400r(), r() * tiny(60D), r() * big(2.0)^rand(rng, 0:43), log(big(2)) * rand(rng, -100:100) + r() * tiny(300), big(rand(rng, -20:20))] for _ in 1:300]...))
+        y = T.(vcat([[2abs(r()), 1 + r() * tiny(50D), abs(r()) * big(2.0)^rand(rng, -5000:5000), big(2.0)^rand(rng, -100:100) * (1 + r() * tiny(200)), 1 + r() / 8, big(rand(rng, 1:200))] for _ in 1:300]...))
+        worst(f, v, w) = maximum(ulps(p, f(exact(q))) for (p, q) in zip(w, v))
+        e1, l1 = worst(exp, x, exp.(x)), worst(log, y, log.(y))
+        println(rpad(T, 14), " largest error in units of eps: exp $(round(e1; digits=2)), log $(round(l1; digits=2))")
+        @test e1 <= 0.6 && l1 <= 2
+        X, Y = WideVector(x), WideVector(y)
+        @test batchmap!(exp, similar(X), X) == exp.(x)
+        @test worst(log, y, batchmap!(log, similar(Y), Y)) <= 2
+    end
+    @test exp(zero(T)) == 1 && iszero(log(one(T))) && isnan(exp(T(NaN))) && isnan(log(T(NaN)))
+    @test isnan(exp(T(1.0e14))) && iszero(exp(T(-1.0e14))) && isnan(exp(T(2)^1000)) && iszero(exp(-T(2)^1000))
+    @test isnan(log(zero(T))) && isnan(log(WideVec(-one(T)))[1])
+    @test_throws DomainError log(-one(T))
+end
+
+@testset "sin, cos, tan and powers: $T" for T in TYPES
+    rng = MersenneTwister(6)
+    D = digits_of(T)
+    setprecision(BigFloat, 2 * 52D + 400) do
+        r() = rand(rng, BigFloat) - 0.5
+        tiny(n) = big(2.0)^-rand(rng, 0:n)
+        halfpi = big(pi) / 2
+        # ordinary, tiny and large arguments, neighbours of multiples of pi/2 up to the closest possible, large multiples
+        x = T.(vcat([[2r(), 200r(), r() * tiny(60D), r() * big(2.0)^rand(rng, 0:49), halfpi * rand(rng, -9:9) + r() * tiny(60D), halfpi * rand(rng, -300:300) * big(2)^rand(rng, 0:39)] for _ in 1:200]...))
+        append!(x, T.([big(2.0)^50, 3 * big(2.0)^80, -big(10.0)^50]))                                    # computed with BigFloat
+        y = T.(vcat([[10abs(r()), abs(r()) * big(2.0)^rand(rng, -200:200), 1 + r() * tiny(40D)] for _ in 1:200]...))
+        z = T.([(6r(), big(0.5), 2000r(), big(rand(rng, -9:9)), big(1) / 3, r() / 100)[mod1(i, 6)] for i in eachindex(y)])
+        worst(w, exact_values) = maximum(ulps(p, q) for (p, q) in zip(w, exact_values))
+        sc = sincos.(exact.(x))
+        errors = (sin=worst(sin.(x), first.(sc)), cos=worst(cos.(x), last.(sc)), tan=worst(tan.(x), first.(sc) ./ last.(sc)), pow=worst(y .^ z, exact.(y) .^ exact.(z)))
+        println(rpad(T, 14), " largest error in units of eps: ", join(("$k $(round(v; digits=2))" for (k, v) in pairs(errors)), ", "))
+        @test errors.sin <= 1 && errors.cos <= 1 && errors.tan <= 1.5 && errors.pow <= 0.6
+        X, Y, Z = WideVector(x), WideVector(y), WideVector(z)
+        @test batchmap!(sin, similar(X), X) == sin.(x) && batchmap!(cos, similar(X), X) == cos.(x)
+        @test worst(batchmap!(tan, similar(X), X), first.(sc) ./ last.(sc)) <= 2
+        @test worst(batchmap!(^, similar(Y), Y, Z), exact.(y) .^ exact.(z)) <= 0.6
+    end
+    o, x = zero(T), T(2)
+    @test iszero(sin(o)) && cos(o) == 1 && iszero(tan(o)) && all(isnan, sincos(T(NaN))) && all(isnan, sincos(x^53000))
+    @test x^0.5 == sqrt(x) && T(4)^0.5 == 2 && T(1024)^T(-0.5) == T(1) / 32 && (-x)^T(3) == -8 && (-x)^T(-2) == 0.25 && 2^x == 4 && abs(x^(1 // 3) * x^(2 // 3) - 2) <= 4eps(T)
+    @test o^x == 0 && o^o == 1 && isnan(o^-x) && isnan(T(NaN)^x) && isnan(x^T(NaN)) && isnan(x^T(1.0e14)) && iszero(x^T(-1.0e14))
+    @test_throws DomainError (-x)^0.5
+    @test isnan(sqrt(-T(NaN))) && isnan(log(-T(NaN))) && isnan((-T(NaN))^0.5)          # NaN with a sign
+    v = WideVec(x)
+    @test (v^2)[1] == 4 && (v^-1)[8] == 0.5 && (n = 0; (v^n)[1] == 1) && (v^0.5)[1] == x^0.5 && (2^v)[1] == 4 && (v^(1 // 2))[1] == x^0.5
+    @test isnan((WideVec(-x)^0.5)[1]) && (WideVec(-x)^3.0)[1] == -8
+end
+
 @testset "generic linear algebra: $T" for T in (Wide256, Wide512)
     rng = MersenneTwister(4)
     H = [T(1) / (i + j - 1) for i in 1:20, j in 1:20]         # Hilbert matrix, condition number about 1e28
@@ -120,12 +176,12 @@ end
 end
 
 @testset "no heap allocation" begin
-    f(a, b) = sqrt(a * b + a) / b
+    f(a, b) = log(sqrt(a * b + a) / b) + exp(a) + tan(b) + a^b
     a, b = Wide512(2), Wide512(3)
     f(a, b)
     @test (@allocated f(a, b)) == 0
     A = WideVector([a for _ in 1:64])
-    g!(A) = batchmap!((x, y) -> x + x * y, A, A, A)
+    g!(A) = batchmap!((x, y) -> exp(-abs(x * y)) + log(abs(x)) + sin(x) * cos(y) + abs(x)^y, A, A, A)
     g!(A)
     @test (@allocated g!(A)) == 0
 end
