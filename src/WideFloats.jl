@@ -1,0 +1,16 @@
+"""
+Fixed-size high-precision floating-point numbers with integer digits, one at a time ([`WideFloat`](@ref)) or eight at a time
+([`WideVec`](@ref), [`WideVector`](@ref), [`batchmap!`](@ref)).
+"""
+module WideFloats
+
+using SIMD: Vec, vifelse, vload, vstore
+
+export WideFloat, Wide256, Wide512, Wide1024, widefloat
+export WideVec, WideVector, batchmap!
+
+include("kernels.jl")
+include("scalar.jl")
+include("batch.jl")
+
+end

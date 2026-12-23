@@ -1,0 +1,125 @@
+using WideFloats
+using LinearAlgebra
+using Random
+using Test
+
+const ALL = (WideFloat{3}, WideFloat{4}, WideFloat{5}, Wide256, WideFloat{7}, WideFloat{8}, Wide512, WideFloat{12}, Wide1024)
+# `Pkg.test(test_args=["6", "11"])` tests only these numbers of digits
+const TYPES = isempty(ARGS) ? ALL : Tuple(WideFloat{parse(Int, a)} for a in ARGS)
+digits_of(::Type{WideFloat{D}}) where {D} = D
+exact(x::WideFloat{D}) where {D} = BigFloat(x; precision=52D)
+
+# Random numbers, many of them with digits 0 or 2^52 - 1 and with nearly equal or very different exponents
+function sample(rng, T)
+    D = digits_of(T)
+    kind = rand(rng, 1:4)
+    d = [kind == 1 ? rand(rng, UInt64) >> 12 : rand(rng, (UInt64(0), UInt64(1), UInt64(2)^52 - 1, UInt64(2)^51, rand(rng, UInt64) >> 12)) for _ in 1:D]
+    d[D] = max(d[D], 1)
+    e = rand(rng, (0, 1, rand(rng, -D-2:D+2), rand(rng, -1000:1000)))
+    return T(WideFloats.Core1{D}(Tuple(d), e, rand(rng, (0, -1))))
+end
+near(rng, x::T) where {T} = rand(rng, Bool) ? T(exact(x) * (1 + big(2.0)^-rand(rng, 1:52digits_of(T)))) : -x
+valid(x::WideFloat{D}) where {D} = isnan(x) || (iszero(x) ? x.c.e == WideFloats.EZERO && x.c.s == 0 : x.c.d[D] != 0 && all(<(UInt64(2)^52), x.c.d))
+ulps(x::T, y::BigFloat) where {T} = iszero(y) ? (iszero(x) ? 0.0 : Inf) : Float64(abs((exact(x) - y) / y) / big(2.0)^(-52 * (digits_of(T) - 1)))
+
+@testset "one number: $T" for T in TYPES
+    rng = MersenneTwister(1)
+    setprecision(BigFloat, 8 * 52 * digits_of(T)) do
+        worst = Dict(op => 0.0 for op in (+, -, *, /, sqrt))
+        ok = true
+        for i in 1:3000
+            a = sample(rng, T)
+            b = i % 3 == 0 ? near(rng, a) : sample(rng, T)
+            for op in (+, -, *, /)
+                r = op(a, b)
+                ok &= valid(r)
+                worst[op] = max(worst[op], ulps(r, op(exact(a), exact(b))))
+            end
+            r = sqrt(abs(a))
+            ok &= valid(r)
+            worst[sqrt] = max(worst[sqrt], ulps(r, sqrt(exact(abs(a)))))
+            ok &= (a < b) == (exact(a) < exact(b)) && (a == b) == (exact(a) == exact(b)) && isless(a, b) == isless(exact(a), exact(b))
+            ok &= iszero(a - a) && a + zero(T) == a && a * one(T) == a && T(exact(a)) == a
+        end
+        @test ok
+        println(rpad(T, 14), " largest error in units of eps: ", join(("$op $(round(worst[op]; digits=2))" for op in (+, -, *, /, sqrt)), ", "))
+        @test all(<=(4), values(worst))
+    end
+end
+
+@testset "special values: $T" for T in TYPES
+    n = T(NaN)
+    x = T(3)
+    for op in (+, -, *, /), (a, b) in ((n, x), (x, n), (n, n), (n, zero(T)), (zero(T), n))
+        @test isnan(op(a, b))
+    end
+    @test isnan(x / zero(T)) && isnan(zero(T) / zero(T)) && isnan(T(Inf)) && isnan(sqrt(n)) && isnan(n^50)
+    @test iszero(zero(T) * x) && iszero(zero(T) / x) && iszero(sqrt(zero(T))) && !signbit(-zero(T)) && zero(T) - x == -x
+    @test !(n == n) && !(n < x) && isequal(n, n) && isless(x, n)
+    @test_throws DomainError sqrt(-x)
+    # exact results come out exact
+    @test all(T(a * b) / T(b) == T(a) for a in 1:40, b in 1:40)
+    @test all(sqrt(T(a)^2) == T(a) for a in 1:300)
+    @test one(T) - (one(T) - eps(T)) == eps(T)
+    @test one(T) + eps(T) > one(T)
+end
+
+@testset "conversions: $T" for T in TYPES
+    rng = MersenneTwister(2)
+    for x in (0.0, 1.0, -1.5, 0.1, 5.0e-324, floatmax(Float64), 2.0^52, -2.0^-52, typemax(Int64), typemin(Int64), typemax(UInt64), -7, big(3)^70, true)
+        @test T(x) == T(BigFloat(x; precision=200))
+        @test x isa Float64 ? Float64(T(x)) === x : true
+    end
+    # Float64(x) is correctly rounded
+    @test all(1:3000) do _
+        a = sample(rng, T)
+        Float64(a) === Float64(exact(a))
+    end
+    @test T("0.1") == T(big"1" / 10) || abs(T("0.1") - T(1) / 10) <= eps(T)
+    @test Int(T(-12)) == -12 && round(Int, T(2.6)) == 3 && floor(T(-2.5)) == -3 && trunc(Int, T(2.6)) == 2
+    @test T(1 // 3) * 3 ≈ 1 && T(π) ≈ BigFloat(π)
+    @test ldexp(T(3), 200) == T(3) * T(big(2)^200) && all(ldexp(T(3), -k) == T(3) / T(big(2)^k) for k in 1:120) && exponent(T(0.75)) == -1 && exponent(T(2)^60) == 60
+    @test T(2)^-58 == ldexp(one(T), -58) && T(3)^0 == 1 && (k = -3; T(2)^k == 0.125) && T(3)^5 == 243
+    @test T(2) + 1 isa T && 0.5 * T(2) == 1 && T(2) * big"1.0" isa BigFloat && hash(T(3)) == hash(3)
+    @test parse(T, string(T(2) / 3)) == T(string(T(2) / 3)) && abs(parse(T, string(T(2) / 3)) - T(2) / 3) <= eps(T)
+end
+@test widefloat(212) == widefloat(256) == Wide256 && widefloat(512) == Wide512 && widefloat(1024) == Wide1024
+@test Wide512(Wide256(3) / 7) == Wide256(3) / 7 && isbitstype(Wide512)
+
+@testset "eight at a time equals one at a time: $T" for T in TYPES
+    rng = MersenneTwister(3)
+    n = 403
+    a = [sample(rng, T) for _ in 1:n]
+    b = [i % 5 == 0 ? near(rng, a[i]) : i % 17 == 0 ? zero(T) : i % 23 == 0 ? T(NaN) : sample(rng, T) for i in 1:n]
+    A, B = WideVector(a), WideVector(b)
+    same(x, y) = all(isequal.(x, y))
+    @test same(A, a) && length(similar(A)) == n
+    y = similar(A)
+    for f in (+, -, *, /, (x, y) -> x + 3 * y, (x, y) -> abs(x) - y)
+        @test same(batchmap!(f, y, A, B), f.(a, b))
+    end
+    @test same(batchmap!(x -> sqrt(abs(x)), y, A), sqrt.(abs.(a)))
+    @test all(isnan(r) == (x < 0) for (r, x) in zip(batchmap!(sqrt, y, A), a))
+    @test_throws DimensionMismatch batchmap!(-, y, WideVector{digits_of(T)}(undef, 3))
+end
+
+@testset "generic linear algebra: $T" for T in (Wide256, Wide512)
+    rng = MersenneTwister(4)
+    H = [T(1) / (i + j - 1) for i in 1:20, j in 1:20]         # Hilbert matrix, condition number about 1e28
+    x = T.(rand(rng, 20))
+    @test norm(lu(H) \ (H * x) - x) < 1.0e-45
+    @test norm(cholesky(Symmetric(H)) \ (H * x) - x) < 1.0e-45
+    Q = qr(H)
+    @test norm(Q.Q * Q.R - H) < 1.0e-70
+end
+
+@testset "no heap allocation" begin
+    f(a, b) = sqrt(a * b + a) / b
+    a, b = Wide512(2), Wide512(3)
+    f(a, b)
+    @test (@allocated f(a, b)) == 0
+    A = WideVector([a for _ in 1:64])
+    g!(A) = batchmap!((x, y) -> x + x * y, A, A, A)
+    g!(A)
+    @test (@allocated g!(A)) == 0
+end
