@@ -331,3 +331,19 @@ end
     @test T(Float64x4(1.5)) == 1.5 && isinf(T(Float64x2(Inf))) && isnan(T(Float64x2(NaN))) && Float64x2(T(Inf))._limbs[1] == Inf
     @test promote_type(T, Float64x4) == T && T(2) * Float64x4(1.5) == 3
 end
+
+@testset "sums as integers, $T" for T in intersect(TYPES, (WideFloat{3}, Wide256, Wide512))
+    D = digits_of(T); rng = Xoshiro(9)
+    setprecision(BigFloat, 52 * 3D) do
+        for scale in (1, 100), signs in ((1, 1), (1, -1), (-1, -1))
+            n = 64; x = [rand(rng, T) * T(2)^rand(rng, -scale:0) for _ in 1:8n]; y = [rand(rng, 1:9) == 1 ? zero(T) : rand(rng, T) for _ in 1:8n]; X, Y = WideVector(x), WideVector(y)
+            top = 2; C = ntuple(_ -> WideFloats.VI(0), D + 1)
+            for g in 1:n; f = WideFloats.mulfixed(WideFloats.loadgroup(X, g), WideFloats.loadgroup(Y, g), top); C = C .+ signs[1 + (g > 30)] .* reinterpret.(WideFloats.VI, f); end
+            d = WideFloats.carryfixed(C); s = WideFloats.carryfixed(ntuple(k -> sum(d[k]), D + 2))
+            q = sum(signs[1 + (i > 240)] * big(x[i]) * big(y[i]) for i in 1:8n)
+            @test abs(big(WideFloats.fromfixed(T, s, top + 1)) - q) <= 8n * big(2.0)^(52 * (top - D - 1)) + abs(q) * big(2.0)^(1 - precision(T))
+            @test WideFloats.carryfixed(Int128.(s)) === s
+        end
+        @test iszero(WideFloats.fromfixed(T, ntuple(_ -> 0, D + 2), 5))
+    end
+end
