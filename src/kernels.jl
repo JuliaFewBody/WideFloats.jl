@@ -181,10 +181,14 @@ end
     return q
 end
 
+# The lowest digit of d rounded by the digit below it. Where a carry would leave the digit (one case in 2^52) the number is cut instead,
+# so that no carries have to be passed on.
+@inline rounded(d::NTuple{D,U}, below::U) where {D,U} = (Base.setindex(d, min(d[1] + (below >> (BITS - 1)), U(MASK)), 1))
+
 function mulcore(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
     r = muldigits(a.d, b.d, sq)
     z = r[D+2] == U(0)
-    d = ntuple(k -> (@inline; vifelse(z, r[k+1], r[k+2])), Val(D))
+    d = rounded(ntuple(k -> (@inline; vifelse(z, r[k+1], r[k+2])), Val(D)), vifelse(z, U(0), r[2]))      # r[2] is rounded already
     e = a.e + b.e + vifelse(z, I(-1), I(0))
     zer = d[D] == U(0)
     s = a.s ⊻ b.s
@@ -214,7 +218,8 @@ function addcore(a::Core{D,U,I}, b::Core{D,U,I}, round::Int64=0) where {D,U,I}
     e2 = vifelse(over, hi.e + 1, hi.e)
     r3, e3, s3 = anylane(r2[D+1] == U(0)) ? cancelled(r2, e2, s1, a, b) : (r2, e2, s1)
     # A sum can be nonzero in the guard digit only after normalization, which moves it up, so the top digit is always kept.
-    r = Core{D,U,I}(topdigits(r3, Val(D)), e3, s3)
+    d = topdigits(r3, Val(D))
+    r = Core{D,U,I}(round == 0 ? rounded(d, r3[1]) : d, e3, s3)
     return anylane(e3 > ELIM) ? canonical(r) : r
 end
 # A sum with a zero on top. A zero sum is positive unless both numbers are -0.
