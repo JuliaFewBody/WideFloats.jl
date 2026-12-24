@@ -54,7 +54,7 @@ end
     return q
 end
 function divcore(b::Core1{D}, a::Core1{D}) where {D}
-    ((a.e > ELIM) | (b.e > ELIM) | (a.d[D] == 0)) && return nancore(Core1{D})
+    special_quotient(b, a) && return quotient(b, a, a)
     b.d[D] == 0 && return b
     d, moved, c = longdivision(b.d, a.d)
     return Core1{D}(d, b.e - a.e + !moved + (c % Int64), a.s ⊻ b.s)
@@ -90,7 +90,8 @@ end
     return q
 end
 function sqrtcore(a::Core1{D}) where {D}
-    ((a.e > ELIM) | (a.s != 0)) && return nancore(Core1{D})
+    (a.d[D] == 0 || (a.e > ELIM && a.s == 0)) && return a
+    a.s != 0 && return nancore(Core1{D})
     a.d[D] == 0 && return a
     d, moved, c = longsqrt(a.d, isodd(a.e - 1))
     return Core1{D}(d, (a.e - 1) >> 1 + 1 - moved + (c % Int64), 0)

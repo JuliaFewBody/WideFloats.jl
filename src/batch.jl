@@ -27,9 +27,11 @@ end
 Base.abs2(a::WideVec{D}) where {D} = WideVec{D}(square(a.c))
 Base.inv(a::WideVec) = 1 / a
 # Comparisons give eight Bools, for `ifelse`.
-Base.isnan(a::WideVec) = a.c.e > ELIM
-Base.:<(a::WideVec{D}, b::WideVec{D}) where {D} = (sub(a.c, b.c).s != VI(0)) & !isnan(a) & !isnan(b)
-Base.:(==)(a::WideVec{D}, b::WideVec{D}) where {D} = (sub(a.c, b.c).d[D] == VU(0)) & !isnan(a) & !isnan(b)
+Base.isnan(a::WideVec) = a.c.e > ENANLIM
+Base.isinf(a::WideVec) = (a.c.e > ELIM) & (a.c.e <= ENANLIM)
+Base.isfinite(a::WideVec) = a.c.e <= ELIM
+Base.:<(a::WideVec{D}, b::WideVec{D}) where {D} = (d = sub(a.c, b.c); (d.s != VI(0)) & (d.d[D] != VU(0)) & !isnan(a) & !isnan(b))
+Base.:(==)(a::WideVec{D}, b::WideVec{D}) where {D} = ((sub(a.c, b.c).d[D] == VU(0)) & !isnan(a) & !isnan(b)) | (isinf(a) & isinf(b) & (a.c.s == b.c.s))
 Base.:<=(a::WideVec{D}, b::WideVec{D}) where {D} = (a < b) | (a == b)
 for op in (:<, :<=, :(==))
     @eval Base.$op(a::WideVec{D}, b::Real) where {D} = $op(a, WideVec(WideFloat{D}(b)))

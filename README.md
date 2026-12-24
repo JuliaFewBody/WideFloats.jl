@@ -39,7 +39,7 @@ batchmap!(v -> v^0.5, w, v)
 | Trigonometric | `sin`, `cos`, `sincos`, `tan`, `asin`, `acos`, `atan(x)`, `atan(y, x)` |
 | Hyperbolic | `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` |
 
-For single numbers there are also `rem`, `mod`, rounding, `nextfloat`, `frexp`, `rand`, conversions, and what generic Julia code builds from these, such as functions of complex numbers. In a group of eight, a comparison gives eight `Bool`s; use `ifelse(x < y, a, b)` instead of a branch. For loops that `batchmap!` cannot express, such as sums, see `WideFloats.loadgroup`.
+For single numbers there are also `rem`, `mod`, rounding, `nextfloat`, `frexp`, `rand`, conversions, and what generic Julia code builds from these, such as functions of complex numbers. `@printf` prints all digits. If MultiFloats.jl is loaded, its numbers convert to and from `WideFloat`, and mixed arithmetic gives a `WideFloat`. In a group of eight, a comparison gives eight `Bool`s; use `ifelse(x < y, a, b)` instead of a branch. For loops that `batchmap!` cannot express, such as sums, see `WideFloats.loadgroup`.
 
 Eigenvalues and singular values need a package with generic algorithms, such as GenericLinearAlgebra.jl.
 
@@ -59,7 +59,7 @@ Eigenvalues and singular values need a package with generic algorithms, such as 
 - Numbers have base-2^52 digits, and every number has its own 64-bit exponent.
 - Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, half an `eps` for most functions and for `/` and `sqrt` of single numbers, and at most two `eps` for `log`. This includes `log(x)` close to `x = 1` and the other functions close to their zeros.
 - `+ - *`, `exp`, `sin` and `cos` give identical results one at a time and eight at a time; the others may differ in the last unit.
-- There is no `Inf`: division by zero, `Inf`, and `NaN` all become `NaN`. `exp(x)` is `NaN` for `x >= 2^43` and zero for `x <= -2^43`. Outside its domain, as in the square root of a negative number or `asin(x)` for `abs(x) > 1`, a function throws a `DomainError` for one number and gives `NaN` in a group of eight.
+- `Inf`, `-0.0` and `NaN` follow the rules of `Float64`. `exp(x)` is `Inf` for `x >= 2^43` and zero for `x <= -2^43`. Outside its domain, as in the square root of a negative number or `asin(x)` for `abs(x) > 1`, a function throws a `DomainError` for one number and gives `NaN` in a group of eight.
 - `sin`, `cos` and `tan` are much slower for `abs(x) >= 2^50`, where they use `BigFloat`, and `NaN` from about `abs(x) = 2^52000` on.
 - The first call of these functions for a type compiles for several seconds, in some cases for up to half a minute.
 

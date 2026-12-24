@@ -61,8 +61,8 @@ function expcore(a::Core{D,U,I}) where {D,U,I}
     t = reinterpret(U, t0 - 52fix)
     w = ntuple(j -> (@inline; shift_left(j > D ? U(1) : y[min(j, D)], j > 1 ? y[max(j - 1, 1)] : U(0), t)), Val(D + 1))
     res = round_last(w, e0 + fix + 1)
-    bad = (a.e > ELIM) | (large & (a.s == I(0)))
-    return pick(bad, nancore(typeof(a)), pick(large, zerocore(typeof(a)), res))
+    res = pick(large, pick(a.s == I(0), infcore(typeof(a)), zerocore(typeof(a))), res)
+    return pick(a.e > ENANLIM, nancore(typeof(a)), res)
 end
 @inline function exp_tables(y::Digits{D}, h, ::Val{i}) where {D,i}
     z, c = times_one_plus(y, table_value(Val(:expm1), h, Val(i), Val(D)))
@@ -110,7 +110,11 @@ function logcore(a::Core{D,U,I}) where {D,U,I}
     k = 52a.e - signedint(sh) - vifelse(j < I(27), I(1), I(0))
     logs = add_columns(signedint(lookup_digits(log1_table(Val(D)), j, Val(D + 1))), signedint(lookup_digits(log2_table(Val(D)), i, Val(D + 1))))
     rest = add_columns(times_constant(Val(:ln2), k, Val(D), U), ntuple(k -> (@inline; k > D + 1 ? I(0) : logs[min(k, D + 1)]), Val(D + 2)))
-    return pick(invalid, nancore(typeof(a)), add(from_columns(rest, I(2), Val(D), U), small))
+    r = add(from_columns(rest, I(2), Val(D), U), small)
+    anylane(invalid) || return r
+    r = pick(invalid, nancore(typeof(a)), r)
+    r = pick((a.e > ELIM) & (a.s == I(0)), a, r)
+    return pick(a.d[D] == U(0), infcore(typeof(a), I(-1)), r)
 end
 
 # ---- sin and cos ------------------------------------------------------------------------------------------------------------------
@@ -181,10 +185,11 @@ function powcore(a::Core{D,U,I}, b::Core{D,U,I}) where {D,U,I}
     V = Val(D + 1)
     r = resize_rounded(expcore(mul(resize(b, V), logcore(Core{D + 1,U,I}(resize(a, V).d, a.e, I(0))))), Val(D))
     whole, odd = parity(b)
-    zero_a, zero_b = a.d[D] == U(0), b.d[D] == U(0)
-    nan = (a.e > ELIM) | (b.e > ELIM) | (zero_a & (b.s != I(0))) | ((a.s != I(0)) & !whole)
-    r = pick(zero_a, zerocore(typeof(a)), flip_sign(r, vifelse(odd, a.s, I(0))))
-    return pick(nan & !zero_b, nancore(typeof(a)), pick(zero_b, onecore(typeof(a)), r))
+    nan = (a.e > ENANLIM) | (b.e > ENANLIM) | ((a.s != I(0)) & !whole & (a.d[D] != U(0)) & (a.e <= ELIM))
+    r = pick(nan, nancore(typeof(a)), flip_sign(r, vifelse(odd, a.s, I(0))))
+    # a^0 = 1, 1^b = 1 and (-1)^(+-Inf) = 1
+    unit = (sub(magnitude(a), onecore(typeof(a))).d[D] == U(0)) & ((a.s == I(0)) | ((b.e > ELIM) & (b.e <= ENANLIM)))
+    return pick((b.d[D] == U(0)) | unit, onecore(typeof(a)), r)
 end
 # A result within 16 units of the relative precision B^(-D) of a number with a digit less becomes that number. This is far below eps and
 # makes results such as 8^(1/3) = 2 exact.
@@ -211,10 +216,12 @@ end
 end
 
 # ---- methods ------------------------------------------------------------------------------------------------------------------------
+check_angle(::WideVec) = nothing
+check_angle(a::WideFloat) = isinf(a) && throw(DomainError(a, "sin, cos and tan are not defined at infinity"))
 for T in (:WideFloat, :WideVec)
     @eval begin
         Base.exp(a::$T{D}) where {D} = $T{D}(expcore(a.c))
-        Base.sincos(a::$T{D}) where {D} = map($T{D}, sincoscore(a.c))
+        Base.sincos(a::$T{D}) where {D} = (check_angle(a); map($T{D}, sincoscore(a.c)))
         Base.sin(a::$T) = sincos(a)[1]
         Base.cos(a::$T) = sincos(a)[2]
         Base.tan(a::$T) = /(sincos(a)...)
@@ -230,6 +237,6 @@ Base.:^(a::WideVec{D}, b::Real) where {D} = a^WideVec(WideFloat{D}(b))
 Base.:^(a::Real, b::WideVec{D}) where {D} = WideVec(WideFloat{D}(a))^b
 Base.:^(a::WideVec{D}, n::Integer) where {D} = n == 0 ? WideVec(one(WideFloat{D})) : n > 0 ? Base.power_by_squaring(a, n) : inv(Base.power_by_squaring(a, -n))
 function Base.:^(a::WideFloat{D}, b::WideFloat{D}) where {D}
-    a < zero(a) && !isnan(b) && !parity(b.c)[1] && throw(DomainError(a, "a negative number needs an integer exponent"))
+    a < zero(a) && isfinite(a) && !isnan(b) && !parity(b.c)[1] && throw(DomainError(a, "a negative number needs an integer exponent"))
     return WideFloat{D}(powcore(a.c, b.c))
 end

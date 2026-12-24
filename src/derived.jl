@@ -1,7 +1,8 @@
 # Functions made from exp, log and the tables. They are computed with one digit more and rounded at the end.
 @inline rounded(f::F, args::Vararg{Core{D},N}) where {F,D,N} = resize_rounded(f(map(a -> (@inline; resize(a, Val(D + 1))), args)...), Val(D))
 @inline magnitude(a::Core{D,U,I}) where {D,U,I} = Core{D,U,I}(a.d, a.e, I(0))
-@inline isnancore(a::Core) = a.e > ELIM
+@inline isnancore(a::Core) = a.e > ENANLIM
+@inline isinfcore(a::Core) = (a.e > ELIM) & (a.e <= ENANLIM)
 @inline iszerocore(a::Core{D,U}) where {D,U} = a.d[D] == U(0)
 @inline one_plus(a::Core) = add(onecore(typeof(a)), a)
 @generated function constant(::Val{name}, ::Type{Core{D,U,I}}) where {name,D,U,I}
@@ -21,11 +22,11 @@ end
 function log1pwide(a::Core)
     w = one_plus(a)
     lost = sub(a, sub(w, onecore(typeof(a))))                   # what 1 + a has rounded off
-    return add(logcore(w), divcore(lost, w))
+    return pick((w.e > ELIM) | iszerocore(w) | iszerocore(a), pick(iszerocore(a), a, logcore(w)), add(logcore(w), divcore(lost, w)))
 end
 function sinhwide(a::Core)
     m = expm1wide(magnitude(a))
-    return flip_sign(halve(add(m, divcore(m, one_plus(m)))), a.s)
+    return flip_sign(pick(isinfcore(m), m, halve(add(m, divcore(m, one_plus(m))))), a.s)
 end
 function coshwide(a::Core)
     y = expcore(magnitude(a))
@@ -40,7 +41,7 @@ end
 function asinhwide(a::Core)
     b = magnitude(a)
     b2 = square(b)
-    return flip_sign(log1pwide(add(b, divcore(b2, one_plus(sqrtcore(one_plus(b2)))))), a.s)
+    return pick(isinfcore(a), a, flip_sign(log1pwide(add(b, divcore(b2, one_plus(sqrtcore(one_plus(b2)))))), a.s))
 end
 function acoshwide(a::Core{D,U,I}) where {D,U,I}
     t = sub(a, onecore(typeof(a)))
@@ -83,7 +84,15 @@ const ATAN_TABLES = 3
 const ATAN_BITS = TABLE_BITS * ATAN_TABLES
 @generated atan_series(x::Digits{D,U}) where {D,U} = series_code(D, 2ATAN_BITS + 1, k -> (-1)^k // (2big(k) + 1))        # 1 - atan(u) / u, x = u^2
 
+# With an infinite argument the angle is that of the numbers with 1 for Inf and 0 for the finite ones.
 function atanwide(y::Core{D,U,I}, x::Core{D,U,I}) where {D,U,I}
+    inf = isinfcore(x) | isinfcore(y)
+    anylane(inf) || return atanfinite(y, x)
+    z = one_digit(typeof(x), 1)
+    part(a) = pick(inf, pick(isinfcore(a), flip_sign(z, a.s), pick(isnancore(a), a, flip_sign(zerocore(typeof(a)), a.s))), a)
+    return atanfinite(part(y), part(x))
+end
+function atanfinite(y::Core{D,U,I}, x::Core{D,U,I}) where {D,U,I}
     F = ftype(U)
     swap = sub(magnitude(x), magnitude(y)).s != I(0)
     p = magnitude(pick(swap, x, y))                             # p <= q
@@ -99,8 +108,8 @@ function atanwide(y::Core{D,U,I}, x::Core{D,U,I}) where {D,U,I}
     t = from_columns(signedint(ntuple(k -> (@inline; k == D ? h : U(0)), Val(D))), I(0), Val(D), U)
     r = add(t, times_one_plus(u, atan_series(fixed_square(u)), I(-1)))
     r = pick(swap, sub(constant(Val(:halfpi), typeof(r)), r), r)
-    r = pick(x.s != I(0), sub(constant(Val(:pi), typeof(r)), r), r)
     r = pick(iszerocore(q), q, r)
+    r = pick(x.s != I(0), sub(constant(Val(:pi), typeof(r)), r), r)
     return pick(isnancore(x) | isnancore(y), nancore(typeof(r)), flip_sign(r, y.s))
 end
 atanwide(a::Core) = atanwide(a, onecore(typeof(a)))

@@ -1,5 +1,7 @@
 using WideFloats
 using LinearAlgebra
+using MultiFloats
+using Printf
 using Random
 using Test
 
@@ -19,7 +21,7 @@ function sample(rng, T)
     return T(WideFloats.Core1{D}(Tuple(d), e, rand(rng, (0, -1))))
 end
 near(rng, x::T) where {T} = rand(rng, Bool) ? T(exact(x) * (1 + big(2.0)^-rand(rng, 1:52digits_of(T)))) : -x
-valid(x::WideFloat{D}) where {D} = isnan(x) || (iszero(x) ? x.c.e == WideFloats.EZERO && x.c.s == 0 : x.c.d[D] != 0 && all(<(UInt64(2)^52), x.c.d))
+valid(x::WideFloat{D}) where {D} = isnan(x) || isinf(x) || (iszero(x) ? x.c.e == WideFloats.EZERO : x.c.d[D] != 0 && all(<(UInt64(2)^52), x.c.d))
 ulps(x::T, y::BigFloat) where {T} = iszero(y) ? (iszero(x) ? 0.0 : Inf) : Float64(abs((exact(x) - y) / y) / big(2.0)^(-52 * (digits_of(T) - 1)))
 
 @testset "one number: $T" for T in TYPES
@@ -53,8 +55,8 @@ end
     for op in (+, -, *, /), (a, b) in ((n, x), (x, n), (n, n), (n, zero(T)), (zero(T), n))
         @test isnan(op(a, b))
     end
-    @test isnan(x / zero(T)) && isnan(zero(T) / zero(T)) && isnan(T(Inf)) && isnan(sqrt(n)) && isnan(n^50)
-    @test iszero(zero(T) * x) && iszero(zero(T) / x) && iszero(sqrt(zero(T))) && !signbit(-zero(T)) && zero(T) - x == -x
+    @test isinf(x / zero(T)) && isnan(zero(T) / zero(T)) && isinf(T(Inf)) && isnan(sqrt(n)) && isnan(n^50)
+    @test iszero(zero(T) * x) && iszero(zero(T) / x) && iszero(sqrt(zero(T))) && signbit(-zero(T)) && zero(T) - x == -x
     @test !(n == n) && !(n < x) && isequal(n, n) && isless(x, n)
     @test_throws DomainError sqrt(-x)
     # exact results come out exact
@@ -114,7 +116,7 @@ end
     # Division and square root use another method than for one number, so they are checked against the exact values.
     setprecision(BigFloat, 8 * 52 * digits_of(T)) do
         batchmap!(/, y, A, B)
-        @test all(isnan(r) ? isnan(q) || iszero(q) : ulps(r, exact(p) / exact(q)) <= 1 for (r, p, q) in zip(y, a, b))
+        @test all(isfinite(r) && !iszero(q) ? ulps(r, exact(p) / exact(q)) <= 1 : isequal(r, p / q) for (r, p, q) in zip(y, a, b))
         batchmap!(x -> sqrt(abs(x)), y, A)
         @test all(ulps(r, sqrt(exact(abs(p)))) <= 1 for (r, p) in zip(y, a))
     end
@@ -140,8 +142,8 @@ end
         @test worst(log, y, batchmap!(log, similar(Y), Y)) <= 2
     end
     @test exp(zero(T)) == 1 && iszero(log(one(T))) && isnan(exp(T(NaN))) && isnan(log(T(NaN)))
-    @test isnan(exp(T(1.0e14))) && iszero(exp(T(-1.0e14))) && isnan(exp(T(2)^1000)) && iszero(exp(-T(2)^1000))
-    @test isnan(log(zero(T))) && isnan(log(WideVec(-one(T)))[1])
+    @test exp(T(1.0e14)) == Inf && iszero(exp(T(-1.0e14))) && exp(T(2)^1000) == Inf && iszero(exp(-T(2)^1000))
+    @test log(zero(T)) == -Inf && isnan(log(WideVec(-one(T)))[1])
     @test_throws DomainError log(-one(T))
 end
 
@@ -170,7 +172,7 @@ end
     o, x = zero(T), T(2)
     @test iszero(sin(o)) && cos(o) == 1 && iszero(tan(o)) && all(isnan, sincos(T(NaN))) && all(isnan, sincos(x^53000))
     @test x^0.5 == sqrt(x) && T(4)^0.5 == 2 && T(1024)^T(-0.5) == T(1) / 32 && (-x)^T(3) == -8 && (-x)^T(-2) == 0.25 && 2^x == 4 && abs(x^(1 // 3) * x^(2 // 3) - 2) <= 4eps(T)
-    @test o^x == 0 && o^o == 1 && isnan(o^-x) && isnan(T(NaN)^x) && isnan(x^T(NaN)) && isnan(x^T(1.0e14)) && iszero(x^T(-1.0e14))
+    @test o^x == 0 && o^o == 1 && o^-x == Inf && isnan(T(NaN)^x) && isnan(x^T(NaN)) && x^T(1.0e14) == Inf && iszero(x^T(-1.0e14))
     @test_throws DomainError (-x)^0.5
     @test isnan(sqrt(-T(NaN))) && isnan(log(-T(NaN))) && isnan((-T(NaN))^0.5)          # NaN with a sign
     v = WideVec(x)
@@ -217,7 +219,7 @@ end
     @test all(log2(x^k) == k for k in -9:9) && all(log10(T(10)^k) == k for k in 0:9) && all(cbrt(T(k)^3) == k for k in -9:9) && all(cbrt(T(2)^(3k)) == T(2)^k for k in -99:99)
     @test all(log2(T(2)^k) == k for k in -999:7:999) && all((T(k)^2)^0.5 == k && (T(k)^-2)^-0.5 == k for k in 1:99) && all((T(2)^4k)^0.25 == T(2)^k for k in -99:99) && atanh(tanh(o)) == 0
     @test atan(o, x) == 0 && atan(o, o) == 0 && atan(x, o) == acos(o) && atan(o, -x) == acos(-one(T)) && atan(-x, o) == asin(-one(T)) && abs(4atan(one(T)) - T(π)) <= eps(T(π))
-    @test tanh(T(2)^3000) == 1 && tanh(-T(2)^3000) == -1 && expm1(-T(2)^3000) == -1 && isnan(sinh(T(2)^3000))
+    @test tanh(T(2)^3000) == 1 && tanh(-T(2)^3000) == -1 && expm1(-T(2)^3000) == -1 && sinh(T(2)^3000) == Inf
     for (f, v) in ((log1p, -x), (log2, -x), (log10, -x), (acosh, o), (acosh, -T(2)^500), (atanh, x), (asin, x), (acos, -x))
         @test_throws DomainError f(v)
         @test isnan(f(WideVec(v))[1])
@@ -280,4 +282,52 @@ end
     h!(B)
     @test (@allocated h!(B)) == 0
     @test (@allocated frexp(a)) == 0
+end
+
+@testset "Inf, -0.0 and NaN as in Float64, $T" for T in intersect(TYPES, (WideFloat{3}, Wide256, Wide512))
+    class(x) = isnan(x) ? :nan : isinf(x) ? (:inf, signbit(x)) : iszero(x) ? (:zero, signbit(x)) : (:finite, signbit(x))
+    call(f, x...) = try class(f(x...)) catch e; e isa DomainError ? :nan : rethrow() end
+    V = [0.0, -0.0, Inf, -Inf, NaN, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0]
+    for x in V, f in (-, abs, sqrt, inv, exp, log, sin, cos, tan, expm1, log1p, log2, log10, cbrt, exp2, exp10, sinh, cosh, tanh, asinh, acosh, atanh, atan, asin, acos)
+        @test call(f, T(x)) == call(f, x)
+        f in (sin, cos, tan) && isinf(x) || @test call(x -> f(WideVec(x))[3], T(x)) == call(f, x)
+    end
+    for x in V, y in V, f in (+, -, *, /, atan, hypot, rem)
+        @test call(f, T(x), T(y)) == call(f, x, y)
+    end
+    for x in V, y in V
+        x == -Inf && y in (0.5, -0.5, -3.0) || @test call(^, T(x), T(y)) == call(^, x, y)
+        @test all(f(T(x), T(y)) == f(x, y) for f in (==, <, <=, isless, isequal))
+        @test all(f(WideVec(T(x)), WideVec(T(y)))[2] == f(x, y) for f in (==, <, <=))
+        isfinite(x) && isfinite(y) || isnan(x) || isnan(y) || class(T(x)) == :nan || @test abs(atan(T(x), T(y)) - atan(x, y)) < 1e-15
+    end
+    for x in (Inf, -Inf, -0.0)
+        @test class(Float64(T(x))) == class(BigFloat(T(x))) == class(T(BigFloat(x))) == class(WideFloat{8}(T(x))) == class(x)
+        @test string(T(x)) == string(BigFloat(x)) && isequal(parse(T, string(x)), T(x))
+    end
+    @test typemax(T) == Inf && prevfloat(T(Inf)) == floatmax(T) && nextfloat(floatmax(T)) == Inf && hash(T(0.0)) != hash(T(-0.0))
+    big_ = T(2)^(2^36); @test isinf(foldl((a, _) -> a * a, 1:14; init=big_)) && iszero(1 / T(Inf))
+end
+
+@testset "@printf with all digits" begin
+    setprecision(BigFloat, 1200) do
+        for T in (Wide256, Wide512, Wide1024), x in (1 / 3, -2.0e10 / 7, 1.0e-30 / 3)
+            a = T(x) / 7
+            @test @sprintf("%.70f|%.60e|%+.12g|%30.8f", a, a, a, a) == (b = BigFloat(a); @sprintf("%.70f|%.60e|%+.12g|%30.8f", b, b, b, b))
+        end
+        @test @sprintf("%f %f %.1f", Wide256(Inf), Wide256(-Inf), Wide256(-0.0)) == @sprintf("%f %f %.1f", big(Inf), big(-Inf), big(-0.0))
+    end
+end
+
+@testset "MultiFloats, $T" for T in intersect(TYPES, (Wide256, Wide512))
+    rng = Xoshiro(7); value(x) = sum(BigFloat, x._limbs)
+    setprecision(BigFloat, 2000) do
+        for M in (Float64x2, Float64x3, Float64x4), k in 1:200
+            x = M(randn(rng)) / 3 * 2.0^rand(rng, -300:300); w = T(x)
+            @test abs(BigFloat(w) - value(x)) <= abs(value(x)) * big(2.0)^(1 - precision(T))
+            y = M(w); @test abs(value(y) - BigFloat(w)) <= abs(value(x)) * big(2.0)^(-52length(x._limbs))
+        end
+    end
+    @test T(Float64x4(1.5)) == 1.5 && isinf(T(Float64x2(Inf))) && isnan(T(Float64x2(NaN))) && Float64x2(T(Inf))._limbs[1] == Inf
+    @test promote_type(T, Float64x4) == T && T(2) * Float64x4(1.5) == 3
 end

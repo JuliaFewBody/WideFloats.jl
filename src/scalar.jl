@@ -5,7 +5,7 @@ A floating-point number with `D` digits of 52 bits and a 64-bit exponent, stored
 are significant: `Wide256 = WideFloat{6}`, `Wide512 = WideFloat{11}`, `Wide1024 = WideFloat{21}`; [`widefloat`](@ref) picks `D`.
 
 Results are not correctly rounded; the relative error of `+ - * / sqrt exp sin cos tan ^` is about one `eps` at most, and that of
-`log` two. There is no `Inf`: division by zero gives `NaN`.
+`log` two. `Inf`, `-0.0` and `NaN` follow the rules of `Float64`.
 """
 struct WideFloat{D} <: AbstractFloat
     c::Core1{D}
@@ -38,12 +38,13 @@ Base.fma(a::T, b::T, c::T) where {T<:WideFloat} = a * b + c
 Base.signbit(a::WideFloat) = a.c.s != 0
 Base.abs(a::WideFloat) = signbit(a) ? -a : a
 Base.iszero(a::WideFloat{D}) where {D} = a.c.d[D] == 0 && !isnan(a)
-Base.isnan(a::WideFloat) = a.c.e > ELIM
-Base.isinf(::WideFloat) = false
-Base.isfinite(a::WideFloat) = !isnan(a)
+Base.isnan(a::WideFloat) = a.c.e > ENANLIM
+Base.isinf(a::WideFloat) = ELIM < a.c.e <= ENANLIM
+Base.isfinite(a::WideFloat) = a.c.e <= ELIM
 
 # -1, 0, 1 for numbers that are not NaN
 function compare(a::WideFloat{D}, b::WideFloat{D}) where {D}
+    a.c.d[D] | b.c.d[D] == 0 && return 0
     a.c.s == b.c.s || return signbit(a) ? -1 : 1
     r = a.c.e == b.c.e ? 0 : a.c.e < b.c.e ? -1 : 1
     k = D
@@ -56,22 +57,28 @@ end
 for (op, t) in ((:(==), :(r == 0)), (:<, :(r < 0)), (:<=, :(r <= 0)))
     @eval Base.$op(a::T, b::T) where {T<:WideFloat} = !isnan(a) && !isnan(b) && (r = compare(a, b); $t)
 end
-Base.isless(a::T, b::T) where {T<:WideFloat} = isnan(b) ? !isnan(a) : a < b
-Base.isequal(a::T, b::T) where {T<:WideFloat} = (isnan(a) && isnan(b)) || a == b
+both_zero(a::WideFloat{D}, b::WideFloat{D}) where {D} = iszero(a) && iszero(b)
+Base.isless(a::T, b::T) where {T<:WideFloat} = isnan(b) ? !isnan(a) : both_zero(a, b) ? signbit(a) && !signbit(b) : a < b
+Base.isequal(a::T, b::T) where {T<:WideFloat} = both_zero(a, b) ? signbit(a) == signbit(b) : (isnan(a) && isnan(b)) || a == b
 Base.hash(a::WideFloat, h::UInt) = isnan(a) ? hash(NaN, h) : hash(exact_big(a), h)
 
 Base.zero(::Type{WideFloat{D}}) where {D} = WideFloat{D}(zerocore(Core1{D}))
 Base.one(::Type{WideFloat{D}}) where {D} = WideFloat{D}(onecore(Core1{D}))
 nan(::Type{WideFloat{D}}) where {D} = WideFloat{D}(nancore(Core1{D}))
+inf(::Type{WideFloat{D}}, negative=false) where {D} = WideFloat{D}(infcore(Core1{D}, negative ? -1 : 0))
+signed_zero(::Type{WideFloat{D}}, negative) where {D} = WideFloat{D}(flip_sign(zerocore(Core1{D}), negative ? -1 : 0))
+# The number for a zero, an infinity or a NaN of another type
+special(::Type{T}, x) where {T<:WideFloat} = isnan(x) ? nan(T) : isinf(x) ? inf(T, signbit(x)) : signed_zero(T, signbit(x))
+special_float(a::WideFloat) = isnan(a) ? NaN : copysign(isinf(a) ? Inf : 0.0, signbit(a) ? -1.0 : 1.0)
 unit(::Type{WideFloat{D}}, e) where {D} = WideFloat{D}(Core1{D}(onecore(Core1{D}).d, e, 0))
 Base.eps(::Type{WideFloat{D}}) where {D} = unit(WideFloat{D}, 2 - D)
-Base.eps(a::T) where {D,T<:WideFloat{D}} = isnan(a) ? a : iszero(a) ? floatmin(T) : unit(T, a.c.e - D + 1)
+Base.eps(a::T) where {D,T<:WideFloat{D}} = !isfinite(a) ? nan(T) : iszero(a) ? floatmin(T) : unit(T, a.c.e - D + 1)
 Base.precision(::Type{WideFloat{D}}; base::Integer=2) where {D} = base == 2 ? BITS * (D - 1) + 1 : floor(Int, (BITS * (D - 1) + 1) / log2(base))
 Base.floatmin(::Type{T}) where {T<:WideFloat} = unit(T, -(Int64(1) << 38))
 Base.floatmax(::Type{WideFloat{D}}) where {D} = WideFloat{D}(Core1{D}(ntuple(_ -> MASK, Val(D)), Int64(1) << 38, 0))
-Base.typemax(::Type{T}) where {T<:WideFloat} = floatmax(T)
-Base.typemin(::Type{T}) where {T<:WideFloat} = -floatmax(T)
-Base.exponent(a::WideFloat{D}) where {D} = isnan(a) || iszero(a) ? throw(DomainError(a, "no exponent")) : BITS * a.c.e - 1 - (leading_zeros(a.c.d[D]) - (64 - BITS))
+Base.typemax(::Type{T}) where {T<:WideFloat} = inf(T)
+Base.typemin(::Type{T}) where {T<:WideFloat} = inf(T, true)
+Base.exponent(a::WideFloat{D}) where {D} = !isfinite(a) || iszero(a) ? throw(DomainError(a, "no exponent")) : BITS * a.c.e - 1 - (leading_zeros(a.c.d[D]) - (64 - BITS))
 
 # ---- conversions ----------------------------------------------------------------------------------------------------------------
 # (-1)^neg * m * 2^p, rounded to nearest
@@ -92,7 +99,7 @@ function from_small(::Type{WideFloat{D}}, m::UInt64, p::Int, neg::Bool) where {D
     return WideFloat{D}(Core1{D}(ntuple(j -> j - 1 - D + n >= 0 ? (w >> (BITS * (j - 1 - D + n))) % UInt64 & MASK : UInt64(0), Val(D)), k + n, neg ? -1 : 0))
 end
 function WideFloat{D}(x::Union{Float16,Float32,Float64}) where {D}
-    isfinite(x) || return nan(WideFloat{D})
+    isfinite(x) && !iszero(x) || return special(WideFloat{D}, x)
     m, p, _ = Base.decompose(Float64(x))
     return from_small(WideFloat{D}, UInt64(abs(m)), Int(p), x < 0)
 end
@@ -107,8 +114,7 @@ struct MPFRHeader
     d::Ptr{UInt64}
 end
 function WideFloat{D}(x::BigFloat) where {D}
-    isfinite(x) || return nan(WideFloat{D})
-    iszero(x) && return zero(WideFloat{D})
+    isfinite(x) && !iszero(x) || return special(WideFloat{D}, x)
     ref = Base.cconvert(Ref{BigFloat}, x)
     GC.@preserve ref begin
         h = unsafe_load(Ptr{MPFRHeader}(Base.unsafe_convert(Ref{BigFloat}, ref)))
@@ -131,7 +137,7 @@ WideFloat{D}(x::Rational) where {D} = WideFloat{D}(BigFloat(x; precision=BITS * 
 WideFloat{D}(x::AbstractIrrational) where {D} = WideFloat{D}(BigFloat(x; precision=BITS * D + 64))
 WideFloat{D}(x::AbstractString) where {D} = WideFloat{D}(BigFloat(x; precision=BITS * D + 64))
 WideFloat{D}(x::WideFloat{D}) where {D} = x
-WideFloat{D}(x::WideFloat{H}) where {D,H} = isnan(x) ? nan(WideFloat{D}) : WideFloat{D}(resize(x.c, Val(D)))
+WideFloat{D}(x::WideFloat{H}) where {D,H} = WideFloat{D}(resize(x.c, Val(D)))
 Base.parse(::Type{T}, s::AbstractString) where {T<:WideFloat} = T(s)
 
 function integer_parts(a::WideFloat{D}) where {D}
@@ -144,8 +150,8 @@ end
 # The words of the number are put together on the stack; MPFR rounds.
 function Base.BigFloat(a::WideFloat{D}, r::RoundingMode=RoundNearest; precision::Integer=Base.precision(BigFloat)) where {D}
     z = BigFloat(; precision)
-    if isnan(a) || iszero(a)
-        ccall((:mpfr_set_d, Base.MPFR.libmpfr), Cint, (Ref{BigFloat}, Cdouble, Base.MPFR.MPFRRoundingMode), z, isnan(a) ? NaN : 0.0, r)
+    if !isfinite(a) || iszero(a)
+        ccall((:mpfr_set_d, Base.MPFR.libmpfr), Cint, (Ref{BigFloat}, Cdouble, Base.MPFR.MPFRRoundingMode), z, special_float(a), r)
         return z
     end
     sh = leading_zeros(a.c.d[D]) - (64 - BITS)
@@ -175,8 +181,7 @@ end
 end
 exact_big(a::WideFloat{D}) where {D} = BigFloat(a; precision=BITS * D)
 function Base.Float64(a::WideFloat{D}) where {D}
-    isnan(a) && return NaN
-    iszero(a) && return 0.0
+    (!isfinite(a) || iszero(a)) && return special_float(a)
     d = a.c.d
     rest = d[D-2] & 0xffffffff
     for k in 1:D-3
@@ -194,7 +199,7 @@ Base.Bool(a::WideFloat) = Bool(exact_big(a))
 for f in (:trunc, :floor, :ceil, :round)
     @eval Base.$f(::Type{T}, a::WideFloat) where {T<:Integer} = $f(T, exact_big(a))
 end
-Base.round(a::T, r::RoundingMode) where {T<:WideFloat} = isnan(a) ? a : T(round(exact_big(a), r))
+Base.round(a::T, r::RoundingMode) where {T<:WideFloat} = isfinite(a) ? T(round(exact_big(a), r)) : a
 function Base.ldexp(a::T, n::Integer) where {T<:WideFloat}
     k, r = fldmod(n, BITS)
     return a * T(Core1{length(a.c.d)}(one_digit(typeof(a.c), Int64(1) << r).d, k + 1, 0))
@@ -202,7 +207,9 @@ end
 
 # The neighbour one unit in the last digit away from zero (step 1) or towards it (step -1)
 function neighbour(a::WideFloat{D}, step) where {D}
-    (isnan(a) || iszero(a)) && return a
+    iszero(a) && return a
+    isfinite(a) || return isinf(a) && step < 0 ? (signbit(a) ? -floatmax(a) : floatmax(a)) : a
+    step > 0 && abs(a) == floatmax(a) && return inf(typeof(a), signbit(a))
     n = (abs(integer_parts(a)[1])) + step
     p = BITS * (a.c.e - D)
     n >> (BITS * (D - 1)) == 0 && return from_integer(WideFloat{D}, (big(1) << (BITS * D)) - 1, p - BITS, signbit(a))         # one digit shorter: finer steps
@@ -215,16 +222,17 @@ function Base.nextfloat(a::WideFloat, n::Integer=1)
     return a
 end
 Base.prevfloat(a::WideFloat, n::Integer=1) = nextfloat(a, -n)
-Base.frexp(a::WideFloat) = isnan(a) || iszero(a) ? (a, 0) : (n = exponent(a) + 1; (ldexp(a, -n), n))
-Base.significand(a::WideFloat) = isnan(a) || iszero(a) ? a : ldexp(a, -exponent(a))
-Base.modf(a::WideFloat) = (i = trunc(a); (a - i, i))
+Base.frexp(a::WideFloat) = !isfinite(a) || iszero(a) ? (a, 0) : (n = exponent(a) + 1; (ldexp(a, -n), n))
+Base.significand(a::WideFloat) = !isfinite(a) || iszero(a) ? a : ldexp(a, -exponent(a))
+Base.modf(a::WideFloat) = (i = trunc(a); (copysign(isinf(a) ? zero(a) : a - i, a), i))
 # Exact
 function Base.rem(a::T, b::T) where {T<:WideFloat}
-    (isnan(a) || isnan(b) || iszero(b)) && return nan(T)
+    (!isfinite(a) || isnan(b) || iszero(b)) && return nan(T)
+    (isinf(b) || iszero(a)) && return a
     abs(a) < abs(b) && return a
     (m, p), (n, q) = integer_parts(abs(a)), integer_parts(abs(b))
     r = p >= q ? mod(m * powermod(big(2), p - q, n), n) : mod(m, n << (q - p))
-    return from_integer(T, r, min(p, q), signbit(a))
+    return iszero(r) ? signed_zero(T, signbit(a)) : from_integer(T, r, min(p, q), signbit(a))
 end
 Random.rand(rng::Random.AbstractRNG, ::Random.SamplerTrivial{Random.CloseOpen01{WideFloat{D}}}) where {D} =
     WideFloat{D}(Core1{D}(normalize_digits(ntuple(_ -> rand(rng, UInt64) & MASK, Val(D)), 0, 0)...))

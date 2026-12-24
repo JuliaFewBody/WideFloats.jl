@@ -1,12 +1,15 @@
 # Arithmetic on numbers stored as D digits in base 2^52, written once for one number (UInt64/Int64/Float64) and for eight numbers
 # at a time (SIMD vectors of the same).
 #     value = (-1)^s * sum(d[k] * B^(k-1-D) for k in 1:D) * B^e,   B = 2^52,   d[D] != 0   (s is stored as 0 or -1)
-# Zero has all digits 0 and exponent EZERO. NaN has an exponent above ELIM. There is no Inf.
+# Zero has all digits 0 and exponent EZERO, and a sign. An exponent above ELIM means Inf, one above ENANLIM NaN; both have the digits of 1,
+# so that a sum is right without a test: the larger exponent wins, and Inf - Inf cancels to NaN.
 const BITS = 52
 const MASK = (UInt64(1) << BITS) - 1
 const EZERO = -(Int64(1) << 40)
-const ENAN = Int64(1) << 42
 const ELIM = Int64(1) << 41
+const EINF = Int64(1) << 42
+const ENANLIM = Int64(1) << 44
+const ENAN = Int64(1) << 45
 
 const VU = Vec{8,UInt64}
 const VI = Vec{8,Int64}
@@ -183,10 +186,10 @@ function mulcore(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
     z = r[D+2] == U(0)
     d = ntuple(k -> (@inline; vifelse(z, r[k+1], r[k+2])), Val(D))
     e = a.e + b.e + vifelse(z, I(-1), I(0))
-    nan = (a.e > ELIM) | (b.e > ELIM)
     zer = d[D] == U(0)
-    e = vifelse(nan, I(ENAN), vifelse(zer, I(EZERO), e))
-    return Core{D,U,I}(d, e, vifelse(zer, I(0), a.s ⊻ b.s))
+    s = a.s ⊻ b.s
+    # 0 * Inf is NaN
+    return anylane(e > ELIM) ? canonical(Core{D,U,I}(d, vifelse(zer, vifelse(e > ELIM, I(ENAN), I(EZERO)), e), s)) : Core{D,U,I}(d, vifelse(zer, I(EZERO), e), s)
 end
 
 # ---- addition -------------------------------------------------------------------------------------------------------------------
@@ -209,12 +212,23 @@ function addcore(a::Core{D,U,I}, b::Core{D,U,I}, round::Int64=0) where {D,U,I}
     over = c > I(0)
     r2 = pick(over, push_one(r1), r1)
     e2 = vifelse(over, hi.e + 1, hi.e)
-    r3, e3, s3 = anylane(r2[D+1] == U(0)) ? normalize_digits(r2, e2, s1) : (r2, e2, s1)
+    r3, e3, s3 = anylane(r2[D+1] == U(0)) ? cancelled(r2, e2, s1, a, b) : (r2, e2, s1)
     # A sum can be nonzero in the guard digit only after normalization, which moves it up, so the top digit is always kept.
-    return Core{D,U,I}(topdigits(r3, Val(D)), e3, s3)
+    r = Core{D,U,I}(topdigits(r3, Val(D)), e3, s3)
+    return anylane(e3 > ELIM) ? canonical(r) : r
 end
-# The sign changes where s is -1; zero has no sign
-@inline flip_sign(a::Core{D,U,I}, s) where {D,U,I} = Core{D,U,I}(a.d, a.e, vifelse(a.d[D] == U(0), I(0), a.s ⊻ s))
+# A sum with a zero on top. A zero sum is positive unless both numbers are -0.
+@inline function cancelled(r, e, s, a::Core{D,U}, b::Core{D,U}) where {D,U}
+    d, e1, s1 = normalize_digits(r, e, s)
+    return d, e1, vifelse((a.d[D] | b.d[D]) == U(0), a.s & b.s, s1)
+end
+# Inf and NaN with the digits and exponents they are stored with
+@inline function canonical(a::Core{D,U,I}) where {D,U,I}
+    nan = a.e > ENANLIM
+    return pick(nan, nancore(typeof(a)), pick((a.e > ELIM) & !nan, infcore(typeof(a), a.s), a))
+end
+# The sign changes where s is -1
+@inline flip_sign(a::Core{D,U,I}, s) where {D,U,I} = Core{D,U,I}(a.d, a.e, a.s ⊻ s)
 @inline negcore(a::Core) = flip_sign(a, -1)
 
 # Short numbers are inlined; for long ones a call costs little and keeps the compile time down.
@@ -232,6 +246,7 @@ inlined(D, ::Type{VU}) = D <= 12
 @inline one_digit(::Type{Core{D,U,I}}, n) where {D,U,I} = Core{D,U,I}(ntuple(k -> (@inline; U(k == D ? n : 0)), Val(D)), I(1), I(0))
 @inline zerocore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(zero_digits(U, Val(D)), I(EZERO), I(0))
 @inline nancore(::Type{Core{D,U,I}}) where {D,U,I} = Core{D,U,I}(one_digit(Core{D,U,I}, 1).d, I(ENAN), I(0))
+@inline infcore(::Type{Core{D,U,I}}, s=I(0)) where {D,U,I} = Core{D,U,I}(one_digit(Core{D,U,I}, 1).d, I(EINF), s)
 # A value good to H digits has a relative error near B^(1-H), and a Newton step squares it.
 step_digits(D) = cld(D + 1, 2)          # start of a step that ends with D digits
 last_digits(D) = min(D, D ÷ 2 + 2)      # start of the last step, with one digit to spare so that exact results come out exact
@@ -262,8 +277,16 @@ function divcore(b::Core{D,U,I}, a::Core{D,U,I}) where {D,U,I}
     x = recip(resize(a, H))
     q0 = resize(mul(resize(b, H), x), Val(D))
     q = add(q0, resize(mul(x, residual(b, a, q0, H)), Val(D)), Int64(1) << (BITS - 1))
-    bad = (a.e > ELIM) | (b.e > ELIM) | (a.d[D] == U(0))
-    return pick(bad, nancore(typeof(a)), pick(b.d[D] == U(0), b, q))
+    return anylane(special_quotient(b, a)) ? quotient(b, a, q) : q
+end
+@inline special_quotient(b::Core{D,U}, a::Core{D,U}) where {D,U} = (a.e > ELIM) | (b.e > ELIM) | (a.d[D] == U(0)) | (b.d[D] == U(0))
+# b / a where one of them is zero, Inf or NaN; q elsewhere
+@noinline function quotient(b::Core{D,U,I}, a::Core{D,U,I}, q) where {D,U,I}
+    s = a.s ⊻ b.s
+    zero_a, zero_b, inf_a, inf_b = a.d[D] == U(0), b.d[D] == U(0), a.e > ELIM, b.e > ELIM
+    nan = (a.e > ENANLIM) | (b.e > ENANLIM) | (zero_a & zero_b) | (inf_a & inf_b)
+    r = pick(zero_b | inf_a, flip_sign(zerocore(typeof(a)), s), q)
+    return pick(nan, nancore(typeof(a)), pick(zero_a | inf_b, infcore(typeof(a), s), r))
 end
 
 @inline half_digits(d::NTuple{D,U}) where {D,U} = ntuple(k -> (@inline; (d[k] >> 1) | (k < D ? (d[min(k + 1, D)] & 1) << (BITS - 1) : U(0))), Val(D))
@@ -272,7 +295,7 @@ end
     z = d[D] == U(0)
     low = (a.d[1] & 1) << (BITS - 1)
     d2 = ntuple(k -> (@inline; vifelse(z, k == 1 ? low : d[max(k - 1, 1)], d[k])), Val(D))
-    return Core{D,U,I}(d2, vifelse(z & (a.d[D] != U(0)), a.e - 1, a.e), a.s)
+    return pick(a.e > ELIM, a, Core{D,U,I}(d2, vifelse(z & (a.d[D] != U(0)), a.e - 1, a.e), a.s))
 end
 @inline function rsqrt(a::Core{2,U,I}) where {U,I}
     m = seed(a)
@@ -293,6 +316,6 @@ function sqrtcore(a::Core{D,U,I}) where {D,U,I}
     y = rsqrt(resize(a, H))
     r0 = resize(mul(resize(a, H), y), Val(D))
     r = add(r0, resize(halve(mul(y, residual(a, r0, r0, H))), Val(D)), Int64(1) << (BITS - 1))
-    bad = (a.e > ELIM) | (a.s != I(0))
-    return pick(bad, nancore(typeof(a)), pick(a.d[D] == U(0), a, r))
+    zer = a.d[D] == U(0)
+    return pick((a.s != I(0)) & !zer, nancore(typeof(a)), pick(zer | (a.e > ELIM), a, r))
 end

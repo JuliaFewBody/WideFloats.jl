@@ -4,6 +4,7 @@ Fixed-size high-precision floating-point numbers with integer digits, one at a t
 """
 module WideFloats
 
+using Printf: Printf
 using Random: Random
 using SIMD: Vec, vgather, vifelse, vload, vstore
 
@@ -18,5 +19,8 @@ include("batch.jl")
 include("series.jl")
 include("elementary.jl")
 include("derived.jl")
+
+# `@printf` and `@sprintf` with all digits
+Printf.tofloat(a::WideFloat) = exact_big(a)
 
 end
