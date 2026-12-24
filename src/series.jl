@@ -35,7 +35,7 @@ digit_table(rows) = UInt64[reinterpret(UInt64, r[k]) for r in rows, k in eachind
 
 # Row i (counted from 0) of a table
 @inline lookup(t::Matrix{UInt64}, i::Int64, k::Int) = @inbounds t[i+1, k]
-@inline lookup(t::Matrix{UInt64}, i::VI, k::Int) = GC.@preserve t vgather(reinterpret(Vec{8,Ptr{UInt64}}, reinterpret(Int64, pointer(t, 1 + size(t, 1) * (k - 1))) + 8i))
+@inline lookup(t::Matrix{UInt64}, i::VI, k::Int) = GC.@preserve t vgather(pointer(t, 1 + size(t, 1) * (k - 1)) + 8i)
 @inline lookup_digits(t::Matrix{UInt64}, i, ::Val{H}) where {H} = ntuple(k -> (@inline; lookup(t, i, k)), Val(H))
 
 # Sum of b[i] * x[i] as signed columns, one more than the digits of x; |b[i]| < 2^51 are integers, x[i] digits, all as Float64
