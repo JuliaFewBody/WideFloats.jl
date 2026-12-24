@@ -275,4 +275,9 @@ end
     g!(A) = batchmap!((x, y) -> tanh(y) + atan(x, y) + exp(-abs(x * y)) + log(abs(x)) + sin(x) * cos(y) + abs(x)^y, A, A, A)
     g!(A)
     @test (@allocated g!(A)) == 0
+    B = WideVector{32}(fill(2, 8))                # Julia treats tuples of 32 and more elements differently
+    h!(B) = batchmap!(x -> exp(inv(x)) * x, B, B)
+    h!(B)
+    @test (@allocated h!(B)) == 0
+    @test (@allocated frexp(a)) == 0
 end

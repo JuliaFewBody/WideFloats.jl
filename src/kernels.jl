@@ -26,7 +26,8 @@ ftype(::Type{UInt64}) = Float64
 ftype(::Type{VU}) = VF
 
 @inline signedint(x::U) where {U} = reinterpret(itype(U), x)
-@inline signedint(x::NTuple{L}) where {L} = ntuple(k -> (@inline; signedint(x[k])), Val(L))        # map is slow above 31 digits
+@inline each(f::F, x::NTuple{L}) where {F,L} = ntuple(k -> (@inline; f(x[k])), Val(L))                # map is slow above 31 digits
+@inline signedint(x::NTuple) = each(signedint, x)
 @inline zero_digits(::Type{U}, ::Val{H}) where {U,H} = ntuple(_ -> (@inline; U(0)), Val(H))
 # H digits from z places below the top (or above it, z < 0) downwards; zeros where there are none
 @inline function topdigits(a::NTuple{L,U}, ::Val{H}, ::Val{z}=Val(0)) where {L,U,H,z}
@@ -143,7 +144,7 @@ end
 @generated function mulcolumns(a::NTuple{D,U}, b::NTuple{D,U}, sq) where {D,U}
     q = quote
         Base.@_inline_meta
-        x, y = map(tofloat, a), map(tofloat, b)
+        x, y = each(tofloat, a), each(tofloat, b)
     end
     for s in D-3:2D-2
         push!(q.args, :(($(Symbol(:l, s)), $(Symbol(:h, s + 1))) = column(x, y, itype(U), Val($s), sq)))
@@ -162,7 +163,7 @@ end
 @generated function muldigits(a::NTuple{D,UInt64}, b::NTuple{D,UInt64}, ::Val{square}=Val(false)) where {D,square}
     q = quote
         Base.@_inline_meta
-        x, y = map(tofloat, a), map(tofloat, b)
+        x, y = each(tofloat, a), each(tofloat, b)
         w = UInt128((mulcolumn(x, y, Int64, Val($(D - 3)), Val(square))[2] + $(Int64(1) << (BITS - 1))) % UInt64)
     end
     for s in D-2:2D-2

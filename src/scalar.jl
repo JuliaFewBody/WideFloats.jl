@@ -196,9 +196,8 @@ for f in (:trunc, :floor, :ceil, :round)
 end
 Base.round(a::T, r::RoundingMode) where {T<:WideFloat} = isnan(a) ? a : T(round(exact_big(a), r))
 function Base.ldexp(a::T, n::Integer) where {T<:WideFloat}
-    (iszero(a) || isnan(a)) && return a
-    m, p = integer_parts(a)
-    return from_integer(T, abs(m), p + n, signbit(a))
+    k, r = fldmod(n, BITS)
+    return a * T(Core1{length(a.c.d)}(one_digit(typeof(a.c), Int64(1) << r).d, k + 1, 0))
 end
 
 # The neighbour one unit in the last digit away from zero (step 1) or towards it (step -1)

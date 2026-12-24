@@ -111,7 +111,7 @@ end
 @inline function block_sum(p::Digits{G,U}, y::Digits{G,U}, ::Val{z}, xs::NTuple{M,NTuple{H}}, b1, b, r::NTuple{L,UInt64}, ::Val{minus}) where {G,U,z,M,H,L,minus}
     t = combine(xs, b, U)
     s, _ = carry(ntuple(k -> (@inline; k == L ? t[k] + b1 : t[k]), Val(L)), U)
-    q = topdigits(fixmul(s, map(U, r)), Val(H))
+    q = topdigits(fixmul(s, each(U, r)), Val(H))
     f = minus ? sub_columns : add_columns
     return carry(f(signedint(q), signedint(topdigits(fixmul(p, y), Val(H), Val(-z)))), U)[1]
 end
@@ -127,7 +127,7 @@ function series_code(D, s, cs...)
         a, b = i ÷ 2, i - i ÷ 2
         push!(q.args, :($(Symbol(:x, i)) = power_product($(Symbol(:x, a)), Val($(zero_digits_of(s, a))), $(Symbol(:x, b)), Val($(zero_digits_of(s, b))), Val($(a == b)))))
     end
-    append!(q.args, [:($(Symbol(:f, i)) = map(tofloat, $(Symbol(:x, i)))) for i in 1:m-1])
+    append!(q.args, [:($(Symbol(:f, i)) = each(tofloat, $(Symbol(:x, i)))) for i in 1:m-1])
     for (j, c) in enumerate(cs)
         append!(q.args, [block_code(D, s, c, m), :($(Symbol(:r, j)) = p)])
     end

@@ -101,7 +101,7 @@ function logcore(a::Core{D,U,I}) where {D,U,I}
     i = min(max(float2int(I, floor((z - 1) * 4096)) + 80, I(0)), I(159))
     p = p1 * tofloat(lookup(LOG2_FACTORS, i, 1))                                              # p1 p2 2^24 < 2^26
     # E = X p1 p2 2^24 - 2^24, exactly; the logarithm of 1 + E / 2^24 is 2 atanh(u) with u = E / (2^25 + E)
-    t = combine((map(tofloat, x),), (p,), U)
+    t = combine((each(tofloat, x),), (p,), U)
     E = from_columns(ntuple(k -> (@inline; k == D + 1 ? t[k] - 2^24 : t[k]), Val(D + 1)), I(1), Val(D), U)
     u = divcore(E, add(one_digit(typeof(E), 2^25), E))
     half = times_one_plus(u, atanh_series(fixed_square(u)), I(0))
