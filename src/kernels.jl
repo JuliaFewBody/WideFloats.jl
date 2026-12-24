@@ -183,7 +183,8 @@ end
 
 # The lowest digit of d rounded by the digit below it. Where a carry would leave the digit (one case in 2^52) the number is cut instead,
 # so that no carries have to be passed on.
-@inline rounded(d::NTuple{D,U}, below::U) where {D,U} = (Base.setindex(d, min(d[1] + (below >> (BITS - 1)), U(MASK)), 1))
+@inline rounded(d::NTuple{D,U}, below::U) where {D,U} =
+    ntuple(k -> (@inline; k == 1 ? min(d[1] + (below >> (BITS - 1)), U(MASK)) : d[k]), Val(D))
 
 function mulcore(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
     r = muldigits(a.d, b.d, sq)
