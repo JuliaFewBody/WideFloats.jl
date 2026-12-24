@@ -28,4 +28,6 @@ include("derived.jl")
 # `@printf` and `@sprintf` with all digits
 Printf.tofloat(a::WideFloat) = exact_big(a)
 
+include("precompile.jl")
+
 end
