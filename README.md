@@ -57,11 +57,11 @@ Eigenvalues and singular values need a package with generic algorithms, such as 
 ## Accuracy and limits
 
 - Numbers have base-2^52 digits, and every number has its own 64-bit exponent.
-- Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, half an `eps` for most functions and for `/` and `sqrt` of single numbers, and at most two `eps` for `log`. This includes `log(x)` close to `x = 1` and the other functions close to their zeros.
+- Results are not guaranteed to be correctly rounded. In the tests, which include nearly cancelling sums and extreme digits, the relative error is at most about one `eps`, half an `eps` for most functions and for `+ - * /` and `sqrt` of single numbers, and at most two `eps` for `log`. Rounding errors have no preferred direction, so they largely cancel in long sums. All this includes `log(x)` close to `x = 1` and the other functions close to their zeros.
 - `+ - *`, `exp`, `sin` and `cos` give identical results one at a time and eight at a time; the others may differ in the last unit.
 - `Inf`, `-0.0` and `NaN` follow the rules of `Float64`. `exp(x)` is `Inf` for `x >= 2^43` and zero for `x <= -2^43`. Outside its domain, as in the square root of a negative number or `asin(x)` for `abs(x) > 1`, a function throws a `DomainError` for one number and gives `NaN` in a group of eight.
 - `sin`, `cos` and `tan` are much slower for `abs(x) >= 2^50`, where they use `BigFloat`, and `NaN` from about `abs(x) = 2^52000` on.
-- The first call of these functions for a type compiles for several seconds, in some cases for up to half a minute.
+- Common calls with single `Wide256` and `Wide512` numbers are compiled when the package is installed. For other sizes, and in groups of eight, the first call of a function compiles for several seconds, in some cases for up to half a minute.
 
 ## Speed
 
