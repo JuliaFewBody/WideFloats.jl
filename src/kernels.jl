@@ -161,13 +161,44 @@ end
     t = mulcolumns(a, b, sq)
     return carry(ntuple(k -> (@inline; k == 1 ? t[1] + (Int64(1) << (BITS - 1)) : t[k]), Val(D + 2)), U)[1]
 end
+@static if IFMA
+    const VData = NTuple{8,VecElement{UInt64}}
+    # c + the low or high 52 bits of a * b
+    @inline madd_low(c::VU, a::VU, b::VU) = VU(ccall("llvm.x86.avx512.vpmadd52l.uq.512", llvmcall, VData, (VData, VData, VData), c.data, a.data, b.data))
+    @inline madd_high(c::VU, a::VU, b::VU) = VU(ccall("llvm.x86.avx512.vpmadd52h.uq.512", llvmcall, VData, (VData, VData, VData), c.data, a.data, b.data))
+    # As above, but the part taken from column D-3 is cut instead of rounded. It is far below the result, whose last bit it can only
+    # change close to a tie: results on CPUs with and without IFMA are the same except in such rare cases.
+    @generated function mulcolumns(a::NTuple{D,VU}, b::NTuple{D,VU}, ::Val{square}) where {D,square}
+        q = quote
+            Base.@_inline_meta
+        end
+        append!(q.args, [:($(Symbol(n, s)) = VU(0)) for n in (:l, :h), s in D-3:2D-1])
+        for s in D-3:2D-2
+            twice, once = column_pairs(D, s, square)
+            for (k, pairs) in enumerate((twice, once))
+                for i in pairs
+                    s >= D - 2 && push!(q.args, :($(Symbol(:l, s)) = madd_low($(Symbol(:l, s)), a[$(i + 1)], b[$(s - i + 1)])))
+                    push!(q.args, :($(Symbol(:h, s + 1)) = madd_high($(Symbol(:h, s + 1)), a[$(i + 1)], b[$(s - i + 1)])))
+                end
+                square && k == 1 && push!(q.args, :($(Symbol(:l, s)) <<= 1; $(Symbol(:h, s + 1)) <<= 1))
+            end
+        end
+        push!(q.args, Expr(:tuple, [:(signedint($(Symbol(:l, s)) + $(Symbol(:h, s)))) for s in D-2:2D-1]...))
+        return q
+    end
+end
+# Half a unit and what column D-3 gives to column D-2, as in the products of eight numbers
+function low_part(D, square)
+    half = Int64(1) << (BITS - 1)
+    IFMA || return :(UInt128((mulcolumn(each(tofloat, a), each(tofloat, b), Int64, Val($(D - 3)), Val($square))[2] + $half) % UInt64))
+    return foldl((u, i) -> :($u + (widemul(a[$(i + 1)], b[$(D - 3 - i + 1)]) >> BITS)), 0:D-3; init=:(UInt128($half)))
+end
 # One number: 64 x 64 -> 128 bit integer products are faster. Same digits as above, bit for bit: the part taken from column D-3 is
 # rounded in the same way.
 @generated function muldigits(a::NTuple{D,UInt64}, b::NTuple{D,UInt64}, ::Val{square}=Val(false)) where {D,square}
     q = quote
         Base.@_inline_meta
-        x, y = each(tofloat, a), each(tofloat, b)
-        w = UInt128((mulcolumn(x, y, Int64, Val($(D - 3)), Val(square))[2] + $(Int64(1) << (BITS - 1))) % UInt64)
+        w = $(low_part(D, square))
     end
     for s in D-2:2D-2
         twice, once = column_pairs(D, s, square)
@@ -186,7 +217,9 @@ end
 @inline rounded(d::NTuple{D,U}, below::U) where {D,U} =
     ntuple(k -> (@inline; k == 1 ? min(d[1] + (below >> (BITS - 1)), U(MASK)) : d[k]), Val(D))
 
-function mulcore(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
+@inline mulcore(a::Core, b::Core, sq=Val(false)) = mulplain(a, b, sq)
+@inline mulcore(a::Core1{D}, b::Core1{D}, sq=Val(false)) where {D} = side_product(D) ? mulside(a, b) : mulplain(a, b, sq)       # single.jl
+@inline function mulplain(a::Core{D,U,I}, b::Core{D,U,I}, sq=Val(false)) where {D,U,I}
     r = muldigits(a.d, b.d, sq)
     z = r[D+2] == U(0)
     d = rounded(ntuple(k -> (@inline; vifelse(z, r[k+1], r[k+2])), Val(D)), vifelse(z, U(0), r[2]))      # r[2] is rounded already
@@ -206,7 +239,9 @@ end
 end
 
 # `round` is added to the guard digit; it must be 0 unless the exponents of a and of the sum are known to agree.
-function addcore(a::Core{D,U,I}, b::Core{D,U,I}, round::Int64=0) where {D,U,I}
+@inline addcore(a::Core, b::Core, round::Int64=0) = addplain(a, b, round)
+@inline addcore(a::Core1{D}, b::Core1{D}, round::Int64=0) where {D} = side_sum(D) && round == 0 ? addside(a, b) : addplain(a, b, round)
+@inline function addplain(a::Core{D,U,I}, b::Core{D,U,I}, round::Int64=0) where {D,U,I}
     sw = a.e < b.e
     hi = pick(sw, b, a)
     lo = pick(sw, a, b)
@@ -239,8 +274,9 @@ end
 
 # Short numbers are inlined; for long ones a call costs little and keeps the compile time down.
 inlined(D, ::Type{UInt64}) = D <= 7
+inlined_product(D, U) = inlined(D, U) || (side_product(D) && D <= 12)
 inlined(D, ::Type{VU}) = D <= 12
-@inline mul(a::Core{D,U}, b::Core{D,U}, sq=Val(false)) where {D,U} = inlined(D, U) ? (@inline mulcore(a, b, sq)) : (@noinline mulcore(a, b, sq))
+@inline mul(a::Core{D,U}, b::Core{D,U}, sq=Val(false)) where {D,U} = inlined_product(D, U) ? (@inline mulcore(a, b, sq)) : (@noinline mulcore(a, b, sq))
 @inline square(a::Core) = mul(a, a, Val(true))
 @inline add(a::Core{D,U}, b::Core{D,U}, round=0) where {D,U} = inlined(D, U) ? (@inline addcore(a, b, round)) : (@noinline addcore(a, b, round))
 @inline sub(a::Core, b::Core) = add(a, negcore(b))
@@ -278,7 +314,8 @@ end
     v = Val(D + 1)
     return resize(sub(resize(c, v), mul(resize(a, v), resize(b, v))), h)
 end
-function divcore(b::Core{D,U,I}, a::Core{D,U,I}) where {D,U,I}
+divcore(b::Core, a::Core) = divnewton(b, a)
+function divnewton(b::Core{D,U,I}, a::Core{D,U,I}) where {D,U,I}
     H = Val(last_digits(D))
     x = recip(resize(a, H))
     q0 = resize(mul(resize(b, H), x), Val(D))
@@ -317,7 +354,8 @@ end
     return add(Y, resize(halve(mul(y, resize(r, H))), Val(D)))
 end
 # Negative numbers give NaN.
-function sqrtcore(a::Core{D,U,I}) where {D,U,I}
+sqrtcore(a::Core) = sqrtnewton(a)
+function sqrtnewton(a::Core{D,U,I}) where {D,U,I}
     H = Val(last_digits(D))
     y = rsqrt(resize(a, H))
     r0 = resize(mul(resize(a, H), y), Val(D))

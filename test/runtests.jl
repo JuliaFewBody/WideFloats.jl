@@ -347,3 +347,39 @@ end
         @test iszero(WideFloats.fromfixed(T, ntuple(_ -> 0, D + 2), 5))
     end
 end
+
+# The two ways to compute with single numbers (src/kernels.jl, src/single.jl); which one is used depends on the length and on the CPU.
+@testset "digits side by side give the same: $T" for T in (TYPES..., (isempty(ARGS) ? (WideFloat{14}, WideFloat{15}, WideFloat{30}) : ())...)
+    W = WideFloats
+    rng = MersenneTwister(8)
+    special = [x.c for x in (zero(T), -zero(T), T(Inf), T(-Inf), T(NaN), one(T))]
+    pick(i) = i % 20 == 0 ? rand(rng, special) : sample(rng, T).c
+    same = true
+    for i in 1:3000
+        a = pick(i)
+        b = i % 7 == 0 ? near(rng, T(a)).c : i % 11 == 0 ? W.negcore(a) : pick(i + rand(rng, 0:19))
+        same &= W.mulside(a, b) === W.mulplain(a, b) && W.addside(a, b) === W.addplain(a, b) && W.square(a) === W.mul(a, a)
+    end
+    @test same
+    for i in 1:300
+        a, b = ntuple(_ -> pick(rand(rng, 1:20)), 8), ntuple(_ -> pick(rand(rng, 1:20)), 8)
+        x, y = W.join_lanes(a), W.join_lanes(b)
+        same &= all(l -> W.lane(W.mul(x, y), l) === W.mul(a[l], b[l]) && W.lane(W.square(x), l) === W.square(a[l]) && W.lane(W.add(x, y), l) === W.add(a[l], b[l]), 1:8)
+    end
+    @test same
+end
+
+@testset "rational numbers, rem2pi, widen: $T" for T in TYPES
+    x = T(0.375)
+    @test x == 3//8 && 3//8 == x && x > 1//3 && 1//3 < x && !(x < 1//3) && -x < -1//3
+    @test isequal(x, 3//8) && hash(x) == hash(3//8)
+    @test T(Inf) > 1//3 && T(-Inf) < 1//3 && T(NaN) != 1//3 && -zero(T) == 0//1
+    @test Rational(x) isa Rational{BigInt} && Rational(x) == 3//8 && Rational(T(1) / 3) == Rational(exact(T(1) / 3))
+    @test widen(T) === WideFloat{2digits_of(T) - 1} && widen(T(1) / 3) == T(1) / 3
+    @test unsafe_trunc(Int, T(-2.75)) == -2 && unsafe_trunc(UInt8, T(200)) == 0xc8
+    for r in (RoundNearest, RoundToZero, RoundDown, RoundUp), v in (T(10), -T(10), T(1) / 3, T(2)^200, -T(1e30))
+        y = setprecision(() -> rem(BigFloat(v), 2 * BigFloat(pi), r), BigFloat, 104digits_of(T) + 1000)
+        @test abs(exact(rem2pi(v, r)) - y) <= abs(y) * big(2.0)^(-52 * (digits_of(T) - 1))
+    end
+    @test isnan(rem2pi(T(Inf), RoundNearest)) && iszero(rem2pi(zero(T), RoundUp))
+end

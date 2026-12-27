@@ -5,6 +5,15 @@
 
 # Remainder w (128 bits) times 1/x as an integer; an error of a few units is allowed
 @inline digit_estimate(w::Int128, xinv::Float64) = unsafe_trunc(Int64, Float64((w >> 48) % Int64) * (2.0^48 * xinv))
+# 2^126 / x for x >= 2^63, a few units off at most, and with it w / x rounded to nearest, for an x 2^12 whose inverse is known: an error
+# of about 2^-10 without a conversion to Float64 in each step
+@inline function integer_reciprocal(x::UInt64)
+    y = 1 / Float64(x)
+    i = unsafe_trunc(UInt64, min(2.0^126 * y, 2.0^63))
+    r = (Int128(1) << 126) - reinterpret(Int128, widemul(x, i))
+    return min(i + (unsafe_trunc(Int64, Float64((r >> 16) % Int64) * (2.0^16 * y)) % UInt64), UInt64(typemax(Int64))) % Int64
+end
+@inline quotient_digit(w::Int128, xinv::Int64) = ((widemul((w >> 41) % Int64, xinv) >> 64) % Int64 + 256) >> 9
 # Digit k of d 2^sh
 @inline shifted_digit(d::NTuple{D,U}, k, sh) where {D,U} = shift_left(k <= D ? d[min(k, D)] : U(0), k > 1 ? d[max(k - 1, 1)] : U(0), sh)
 
@@ -39,7 +48,7 @@ end
         push!(q.args, :($(Symbol(:a, D - k)) = reinterpret(Int64, shifted_digit(a, $k, sh)); $(Symbol(:b, D - k + 1)) = reinterpret(Int64, shifted_digit(b, $k, sh))))
     end
     push!(q.args, :(b0 = reinterpret(Int64, shifted_digit(b, $(D + 1), sh))))
-    push!(q.args, :(xinv = 1 / (Float64(a0) + Float64(a1) * 2.0^-52)))
+    push!(q.args, :(xinv = integer_reciprocal((a0 % UInt64) << 12 | (a1 % UInt64) >> 40)))
     push!(q.args, :(w = Int128(b0) << BITS + b1))
     for k in 1:L                    # w: what is left at the weight of digit k; v: the next column without q[k]
         qk = Symbol(:q, k)
@@ -47,7 +56,7 @@ end
         for i in max(1, k + 1 - (D - 1)):k-1
             push!(q.args, :(v -= widemul($(Symbol(:q, i)), $(Symbol(:a, k + 1 - i)))))
         end
-        push!(q.args, :($qk = digit_estimate(w + (v >> BITS), xinv)))
+        push!(q.args, :($qk = quotient_digit(w + (v >> BITS), xinv)))
         k < L && push!(q.args, :(w = (w - widemul($qk, a0)) << BITS + v - widemul($qk, a1)))
     end
     push!(q.args, :(collect_digits($(Expr(:tuple, [Symbol(:q, k) for k in 1:L]...)), 0, Val(D))))

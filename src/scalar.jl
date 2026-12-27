@@ -193,12 +193,20 @@ function Base.Float64(a::WideFloat{D}) where {D}
 end
 (::Type{T})(a::WideFloat) where {T<:Union{Float16,Float32}} = T(exact_big(a))
 Base.Rational{BigInt}(a::WideFloat) = Rational{BigInt}(exact_big(a))
+Base.Rational(a::WideFloat) = Rational{BigInt}(a)
+# a = num * 2^pow / den, for comparisons with rational numbers
+function Base.decompose(a::WideFloat)
+    isfinite(a) || return big(isnan(a) ? 0 : signbit(a) ? -1 : 1), 0, 0
+    n, p = integer_parts(a)
+    return n, p, signbit(a) && iszero(a) ? -1 : 1
+end
 (::Type{T})(a::WideFloat) where {T<:Integer} = T(exact_big(a))
 Base.BigInt(a::WideFloat) = BigInt(exact_big(a))
 Base.Bool(a::WideFloat) = Bool(exact_big(a))
 for f in (:trunc, :floor, :ceil, :round)
     @eval Base.$f(::Type{T}, a::WideFloat) where {T<:Integer} = $f(T, exact_big(a))
 end
+Base.unsafe_trunc(::Type{T}, a::WideFloat) where {T<:Integer} = unsafe_trunc(T, exact_big(a))
 Base.round(a::T, r::RoundingMode) where {T<:WideFloat} = isfinite(a) ? T(round(exact_big(a), r)) : a
 function Base.ldexp(a::T, n::Integer) where {T<:WideFloat}
     k, r = fldmod(n, BITS)
@@ -234,6 +242,12 @@ function Base.rem(a::T, b::T) where {T<:WideFloat}
     r = p >= q ? mod(m * powermod(big(2), p - q, n), n) : mod(m, n << (q - p))
     return iszero(r) ? signed_zero(T, signbit(a)) : from_integer(T, r, min(p, q), signbit(a))
 end
+# With as many digits of 2pi as the exponent needs
+function Base.rem2pi(a::T, r::RoundingMode) where {D,T<:WideFloat{D}}
+    isfinite(a) || return nan(T)
+    iszero(a) && return a
+    return T(setprecision(() -> rem(BigFloat(a), 2 * BigFloat(pi), r), BigFloat, BITS * (2D + max(0, a.c.e)) + 64))
+end
 Random.rand(rng::Random.AbstractRNG, ::Random.SamplerTrivial{Random.CloseOpen01{WideFloat{D}}}) where {D} =
     WideFloat{D}(Core1{D}(normalize_digits(ntuple(_ -> rand(rng, UInt64) & MASK, Val(D)), 0, 0)...))
 Random.Sampler(::Type{R}, ::Type{T}, n::Random.Repetition) where {R<:Random.AbstractRNG,T<:WideFloat} = Random.SamplerTrivial(Random.CloseOpen01{T}())
@@ -241,6 +255,7 @@ Random.Sampler(::Type{R}, ::Type{T}, n::Random.Repetition) where {R<:Random.Abst
 Base.promote_rule(::Type{WideFloat{D}}, ::Type{<:Union{Integer,Float16,Float32,Float64,Rational,AbstractIrrational}}) where {D} = WideFloat{D}
 Base.promote_rule(::Type{WideFloat{D}}, ::Type{WideFloat{H}}) where {D,H} = WideFloat{max(D, H)}
 Base.promote_rule(::Type{<:WideFloat}, ::Type{BigFloat}) = BigFloat
+Base.widen(::Type{WideFloat{D}}) where {D} = WideFloat{2D - 1}                                     # twice the bits: Wide256, Wide512, Wide1024
 
 Base.show(io::IO, a::WideFloat{D}) where {D} = print(io, BigFloat(a; precision=BITS * (D - 1) + 1))
 Base.print(io::IO, a::WideFloat) = show(io, a)

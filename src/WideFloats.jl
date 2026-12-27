@@ -6,7 +6,7 @@ module WideFloats
 
 using Printf: Printf
 using Random: Random
-using SIMD: Vec, vgather, vifelse, vload, vstore
+using SIMD: Vec, bitmask, shufflevector, vgather, vifelse, vload, vstore
 
 export WideFloat, Wide256, Wide512, Wide1024, widefloat
 export WideVec, WideVector, batchmap!
@@ -16,7 +16,9 @@ public mulfixed, carryfixed, fromfixed
 public Core, Core1, Core8, BITS, MASK, EZERO, VU, VI, VF, lane, join_lanes, add, negcore, resize, one_digit, pick
 public carry, topdigits, shiftdown, shift_left, normalize_digits, negated, word_bits, to_words
 
+include("cpu.jl")
 include("kernels.jl")
+include("single.jl")
 include("longdivision.jl")
 include("scalar.jl")
 include("batch.jl")
