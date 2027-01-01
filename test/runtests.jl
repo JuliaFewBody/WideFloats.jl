@@ -328,6 +328,15 @@ end
             y = M(w); @test abs(value(y) - BigFloat(w)) <= abs(value(x)) * big(2.0)^(-52length(x._limbs))
         end
     end
+    # every digit pattern, exponents on both sides of the limits of the fast method
+    setprecision(BigFloat, 4000) do
+        for M in (Float64x2, Float64x3, Float64x4), k in 1:2000
+            w = sample(rng, T); w = T(WideFloats.Core1{digits_of(T)}(w.c.d, rand(rng, -14:18), w.c.s)); y = M(w); l = y._limbs
+            @test abs(value(y) - BigFloat(w)) <= abs(BigFloat(w)) * big(2.0)^(-52length(l))
+            @test all(i -> abs(l[i+1]) <= eps(l[i]), 1:length(l)-1)
+        end
+        @test signbit(Float64x4(T(-0.0))._limbs[1]) && iszero(Float64x4(T(0))) && isnan(Float64x4(T(NaN))._limbs[1]) && Float64x4(T(-Inf))._limbs[1] == -Inf
+    end
     @test T(Float64x4(1.5)) == 1.5 && isinf(T(Float64x2(Inf))) && isnan(T(Float64x2(NaN))) && Float64x2(T(Inf))._limbs[1] == Inf
     @test promote_type(T, Float64x4) == T && T(2) * Float64x4(1.5) == 3
 end
